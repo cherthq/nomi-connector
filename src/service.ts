@@ -85,7 +85,7 @@ export async function startService(config: Config, log: Logger, overrides: Servi
   if (voice) void voice.prewarm().catch(() => log.warn('voice_prewarm_failed'));
 
   supervisor = new Supervisor({
-    store, log, pollIntervalMs: config.pollIntervalMs,
+    store, log, companions, pollIntervalMs: config.pollIntervalMs,
     messageLoop: binding => new MessageLoop({
       store, secrets, control, companions, log, publicOrigin: config.publicOrigin, bindingChanged,
       nomiFor: b => nomiFor(b),

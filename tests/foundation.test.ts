@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createHmac, randomBytes } from 'node:crypto';
 import { ChertControl, ChertError, last4, normalizePhone } from '../src/chert/control.js';
 import { loadConfig } from '../src/config.js';
-import { Companion } from '../src/core/companion.js';
+import { Companion, Companions } from '../src/core/companion.js';
 import { createLogger, redact } from '../src/log.js';
 import { Sealer, SealError, fieldAad } from '../src/seal.js';
 
@@ -119,6 +119,26 @@ describe('companion queue', () => {
     expect(peak).toBe(1);
     expect(results.map(r => r.status)).toEqual(['fulfilled', 'rejected', 'fulfilled']);
     expect(companion.busy).toBe(false);
+  });
+
+  it('releases an idle companion only, never one with a call or a waiting task', async () => {
+    const companions = new Companions();
+    const first = companions.get('b1');
+    expect(companions.release('b1')).toBe(true);
+    expect(companions.get('b1')).not.toBe(first);
+    const calling = companions.get('b1');
+    calling.beginCall('call-1');
+    expect(companions.release('b1')).toBe(false);
+    calling.endCall('call-1');
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    const task = calling.run(() => gate);
+    expect(companions.release('b1')).toBe(false);
+    finish();
+    await task;
+    await new Promise(resolve => setImmediate(resolve));
+    expect(companions.release('b1')).toBe(true);
+    expect(companions.release('unknown')).toBe(true);
   });
 
   it('gives the companion to one call at a time and ignores a late end of an old call', () => {

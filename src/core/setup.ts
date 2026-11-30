@@ -825,7 +825,10 @@ export class SetupService {
       await this.deps.secrets.set(binding.id, 'owner_phone', phone);
       const updated = await this.deps.store.updateBinding(binding.id, { ownerLast4: last4(phone) });
       this.deps.log.info('setup_phone_saved', { binding_id: binding.id });
-      return this.issueCode(session, updated);
+      const code = await this.issueCode(session, updated);
+      // The setup can pair now: the supervisor starts its message loop without waiting for the next reconcile.
+      this.deps.hooks.bindingChanged(binding.id);
+      return code;
     });
   }
 

@@ -198,6 +198,14 @@ describe('pairing', () => {
     expect(await h.secrets.get(session.bindingId, 'owner_phone')).toBe(OWNER_PHONE);
   });
 
+  it('tells the supervisor once a setup can pair, so its message loop starts at once', async () => {
+    const h = harness();
+    const session = await atPhone(h);
+    expect(h.changed).not.toContain(session.bindingId);
+    await h.setup.setPhone(session, '+1 (415) 555-0100');
+    expect(h.changed).toContain(session.bindingId);
+  });
+
   it('pairs on the code, any case, inside other words, from the owner phone; then the binding is ready and a confirmation is sent', async () => {
     const h = harness();
     const { session, code } = await atPair(h);
