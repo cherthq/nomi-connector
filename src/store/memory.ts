@@ -10,6 +10,7 @@ export class MemoryStore implements Store {
   private readonly inbound = new Map<string, InboundMessage>();
   private readonly calls = new Map<string, CallRecord>();
   private readonly sessions = new Map<string, SetupSession>();
+  private readonly notices = new Map<string, Date>();
 
   async migrate(): Promise<void> {}
   async close(): Promise<void> {}
@@ -87,6 +88,19 @@ export class MemoryStore implements Store {
 
   async listInboundInState(state: InboundState): Promise<InboundMessage[]> {
     return [...this.inbound.values()].filter(m => m.state === state).map(m => ({ ...m }));
+  }
+
+  async claimNotice(bindingId: string, kind: string, at: Date, quietSince: Date): Promise<boolean> {
+    const key = `${bindingId}:${kind}`;
+    const last = this.notices.get(key);
+    if (last && last.getTime() > quietSince.getTime()) return false;
+    this.notices.set(key, new Date(at));
+    return true;
+  }
+
+  async releaseNotice(bindingId: string, kind: string, at: Date): Promise<void> {
+    const key = `${bindingId}:${kind}`;
+    if (this.notices.get(key)?.getTime() === at.getTime()) this.notices.delete(key);
   }
 
   async upsertCall(record: CallRecord): Promise<void> {

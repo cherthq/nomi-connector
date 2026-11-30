@@ -47,6 +47,11 @@ export const MAX_NOMI_ATTEMPTS = 12;
 export const MAX_REPLY_ATTEMPTS = 6;
 /** A reply longer than one Chert text goes out as at most this many texts. */
 export const MAX_REPLY_PARTS = 3;
+/** A notice of one kind goes to a binding's owner at most once in this time; later cases are journaled without a text. */
+export const NOTICE_QUIET_MS = 30 * 60_000;
+
+/** The kinds of connector notice. Each kind has its own quiet window. */
+export type NoticeKind = 'busy' | 'quota' | 'key_invalid' | 'nomi_missing' | 'too_long' | 'unsupported' | 'no_answer' | 'rejected';
 
 const backoff = (attempt: number, base: number, cap: number) => Math.min(cap, base * 2 ** Math.max(0, attempt - 1));
 
@@ -212,7 +217,7 @@ export class MessageLoop {
     }
     if (message.textSealed === null) {
       await store.transitionInbound(binding.id, message.chertMessageId, ['queued'], { state: 'skipped', outcome: 'unsupported_content' });
-      await this.notice(binding, message.chertMessageId, `Only text reaches ${binding.nomiName ?? 'your Nomi'} for now. Photos, files and reactions are not passed on.`);
+      await this.notice(binding, message.chertMessageId, 'unsupported', `Only text reaches ${binding.nomiName ?? 'your Nomi'} for now. Photos, files and reactions are not passed on.`);
       return true;
     }
     const nomi = await this.deps.nomiFor(binding);
@@ -249,7 +254,7 @@ export class MessageLoop {
       case 'rate_limited': {
         if (attempts >= MAX_NOMI_ATTEMPTS) {
           await move({ state: 'failed', outcome: `nomi_${error.kind}`, textSealed: null });
-          await this.notice(binding, message.chertMessageId, `${name} stayed busy, so this text was not passed on. Send it again in a minute.`);
+          await this.notice(binding, message.chertMessageId, 'busy', `${name} stayed busy, so this text was not passed on. Send it again in a minute.`);
           return true;
         }
         const wait = error.kind === 'busy' ? backoff(attempts, 3_000, 60_000) : backoff(attempts, 15_000, 300_000);
@@ -258,11 +263,12 @@ export class MessageLoop {
       }
       case 'quota_exhausted':
         await move({ state: 'failed', outcome: 'nomi_quota', textSealed: null });
-        await this.notice(binding, message.chertMessageId, `${name} has reached today's message limit on your Nomi plan. Texts work again when it resets.`);
+        // Nomi gives no reset time today, so the notice stays general rather than guessing one.
+        await this.notice(binding, message.chertMessageId, 'quota', `${name} has reached today's message limit on your Nomi plan. Texts work again when it resets.`);
         return true;
       case 'too_long':
         await move({ state: 'failed', outcome: 'too_long', textSealed: null });
-        await this.notice(binding, message.chertMessageId, `That text is too long for Nomi: 400 characters on a free Nomi plan, 800 with a subscription. Send it in shorter parts.`);
+        await this.notice(binding, message.chertMessageId, 'too_long', `That text is too long for Nomi: 400 characters on a free Nomi plan, 800 with a subscription. Send it in shorter parts.`);
         return true;
       case 'unauthorized':
       case 'not_found':
@@ -273,11 +279,11 @@ export class MessageLoop {
       case 'no_reply':
       case 'uncertain':
         await move({ state: 'nomi_uncertain', outcome: error.kind, textSealed: null });
-        await this.notice(binding, message.chertMessageId, `${name} did not answer in time. Your text may have reached ${name}; any reply shows in the Nomi app.`);
+        await this.notice(binding, message.chertMessageId, 'no_answer', `${name} did not answer in time. Your text may have reached ${name}; any reply shows in the Nomi app.`);
         return true;
       default:
         await move({ state: 'failed', outcome: 'nomi_rejected', textSealed: null });
-        await this.notice(binding, message.chertMessageId, `Nomi did not accept that text. Try again, or check the Nomi app.`);
+        await this.notice(binding, message.chertMessageId, 'rejected', `Nomi did not accept that text. Try again, or check the Nomi app.`);
         return true;
     }
   }
@@ -333,16 +339,27 @@ export class MessageLoop {
     }
   }
 
-  /** A short note from the connector, not from the Nomi. At most one per inbound text (same idempotency key). */
-  private async notice(binding: Binding, messageId: string, sentence: string): Promise<void> {
-    const apiKey = await this.deps.secrets.get(binding.id, 'chert_api_key');
-    const phone = await this.deps.secrets.get(binding.id, 'owner_phone');
+  /**
+   * A short note from the connector, not from the Nomi. At most one per inbound text (same idempotency key), and at
+   * most one of each kind per binding in NOTICE_QUIET_MS: the person heard about that trouble already, and the journal
+   * row records each later case. A notice Chert certainly did not take gives its claim back.
+   */
+  private async notice(binding: Binding, messageId: string, kind: NoticeKind, sentence: string): Promise<void> {
+    const { store, secrets, control, log } = this.deps;
+    const apiKey = await secrets.get(binding.id, 'chert_api_key');
+    const phone = await secrets.get(binding.id, 'owner_phone');
     if (!apiKey || !phone || !binding.chertProjectId || !binding.chertLineId) return;
+    const at = new Date(this.now());
+    if (!(await store.claimNotice(binding.id, kind, at, new Date(at.getTime() - NOTICE_QUIET_MS)))) {
+      log.info('notice_held', { binding_id: binding.id, message_id: messageId, kind });
+      return;
+    }
     try {
-      await this.deps.control.sendSharedMessage(apiKey, binding.chertProjectId,
+      await control.sendSharedMessage(apiKey, binding.chertProjectId,
         { lineId: binding.chertLineId, recipient: phone, text: `Chert: ${sentence}` }, `nomi-notice-${binding.id}-${messageId}`);
     } catch (error) {
-      this.deps.log.warn('notice_failed', { binding_id: binding.id, message_id: messageId, kind: error instanceof ChertError ? error.kind : 'error' });
+      log.warn('notice_failed', { binding_id: binding.id, message_id: messageId, kind, error_kind: error instanceof ChertError ? error.kind : 'error' });
+      if (!(error instanceof ChertError && error.ambiguous)) await store.releaseNotice(binding.id, kind, at);
     }
   }
 
@@ -353,7 +370,7 @@ export class MessageLoop {
     this.deps.log.warn('binding_needs_attention', { binding_id: binding.id, reason });
     this.deps.bindingChanged(binding.id);
     if (messageId && (reason === 'nomi_key_invalid' || reason === 'nomi_missing')) {
-      await this.notice(binding, messageId, reason === 'nomi_key_invalid'
+      await this.notice(binding, messageId, reason === 'nomi_key_invalid' ? 'key_invalid' : 'nomi_missing', reason === 'nomi_key_invalid'
         ? `Nomi refused the connection key. Reconnect Nomi at ${this.deps.publicOrigin} and your waiting texts will go through.`
         : `The chosen Nomi is no longer in your Nomi account. Choose one again at ${this.deps.publicOrigin}.`);
     }

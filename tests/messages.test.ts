@@ -273,6 +273,51 @@ describe('iMessage loop', () => {
   });
 });
 
+describe('connector notices', () => {
+  it('sends one notice of a kind per binding in 30 minutes, and records later cases without a text', async () => {
+    const h = harness({ chat: async () => { throw new NomiError('quota_exhausted', 'LimitExceeded', 400); } });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'one', T0), h.inbound('m2', 'two', T0 + 1)]);
+    const loop = new MessageLoop(h.deps, binding);
+    await loop.pollOnce();
+    h.advance(29 * 60_000);
+    h.setList([h.inbound('m3', 'three', T0 + 29 * 60_000)]);
+    await loop.pollOnce();
+    expect(h.asked).toEqual(['one', 'two', 'three']);
+    for (const id of ['m1', 'm2', 'm3']) expect(await h.store.getInbound(binding.id, id)).toMatchObject({ state: 'failed', outcome: 'nomi_quota' });
+    expect(h.sent.map(s => s.key)).toEqual([`nomi-notice-${binding.id}-m1`]);
+    expect(h.logs.filter(l => l.includes('"notice_held"'))).toHaveLength(2);
+    expect(h.logs.join('\n')).toMatch(/"notice_held".*"kind":"quota"/);
+
+    h.advance(60_001);
+    h.setList([h.inbound('m4', 'four', T0 + 30 * 60_000 + 1)]);
+    await loop.pollOnce();
+    expect(h.sent.map(s => s.key)).toEqual([`nomi-notice-${binding.id}-m1`, `nomi-notice-${binding.id}-m4`]);
+    expect(h.sent[1]!.text).toMatch(/^Chert: .*today's message limit/);
+  });
+
+  it('keeps kinds apart: a different kind of trouble still gets its own notice', async () => {
+    const h = harness({ chat: async text => { throw new NomiError(text === 'long' ? 'too_long' : 'no_reply', undefined, 400); } });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'a', T0), h.inbound('m2', 'long', T0 + 1), h.inbound('m3', 'b', T0 + 2), h.inbound('m4', 'long', T0 + 3)]);
+    await new MessageLoop(h.deps, binding).pollOnce();
+    expect(h.sent.map(s => s.key)).toEqual([`nomi-notice-${binding.id}-m1`, `nomi-notice-${binding.id}-m2`]);
+    expect(h.sent.map(s => s.text)).toEqual([expect.stringMatching(/did not answer in time/), expect.stringMatching(/too long for Nomi/)]);
+  });
+
+  it('lets the next case notify when Chert refused the notice', async () => {
+    let refuse = true;
+    const h = harness({
+      chat: async () => { throw new NomiError('quota_exhausted', 'LimitExceeded', 400); },
+      send: async () => { if (refuse) { refuse = false; throw new ChertError('rate_limited', 429, undefined); } return { id: 'n', state: 'pending' }; },
+    });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'one', T0), h.inbound('m2', 'two', T0 + 1)]);
+    await new MessageLoop(h.deps, binding).pollOnce();
+    expect(h.sent.map(s => s.key)).toEqual([`nomi-notice-${binding.id}-m2`]);
+  });
+});
+
 /** Sentences of ten tagged words, so a word cut in two would not match any word of the original. */
 function prose(sentences: number, tag: string): string {
   return Array.from({ length: sentences }, (_, s) => `${Array.from({ length: 10 }, (_, w) => `${tag}${s}w${w}`).join(' ')}.`).join(' ');

@@ -150,6 +150,14 @@ export interface Store {
   /** Every message in a state, across bindings (start-up recovery). */
   listInboundInState(state: InboundState): Promise<InboundMessage[]>;
 
+  /**
+   * Claims the right to send a connector notice of `kind` to a binding's owner: true, and `at` recorded, when the last
+   * one of that kind was sent at or before `quietSince` (or never). False means a notice of that kind went out recently.
+   */
+  claimNotice(bindingId: string, kind: string, at: Date, quietSince: Date): Promise<boolean>;
+  /** Takes back the claim made at `at` when its notice was certainly not sent, so the next case may send one. */
+  releaseNotice(bindingId: string, kind: string, at: Date): Promise<void>;
+
   upsertCall(record: CallRecord): Promise<void>;
   getCall(bindingId: string, callId: string): Promise<CallRecord | undefined>;
   updateCall(bindingId: string, callId: string, patch: CallPatch): Promise<CallRecord | undefined>;

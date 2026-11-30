@@ -78,6 +78,25 @@ function contract(name: string, make: () => Promise<Store>) {
       expect((await store.listOpenCalls()).map(c => c.callId)).not.toContain('call-1');
     });
 
+    it('grants one notice of a kind per quiet window, per binding, and takes back a claim whose notice was not sent', async () => {
+      const { id } = await store.createBinding();
+      const other = await store.createBinding();
+      const window = 30 * 60_000;
+      const t0 = Date.parse('2026-11-30T10:00:00Z');
+      const claim = (binding: string, kind: string, ms: number) => store.claimNotice(binding, kind, new Date(t0 + ms), new Date(t0 + ms - window));
+      expect(await claim(id, 'quota', 0)).toBe(true);
+      expect(await claim(id, 'quota', 60_000)).toBe(false);
+      expect(await claim(id, 'quota', window - 1)).toBe(false);
+      expect(await claim(id, 'busy', 60_000)).toBe(true);
+      expect(await claim(other.id, 'quota', 60_000)).toBe(true);
+      expect(await claim(id, 'quota', window)).toBe(true);
+      expect(await claim(id, 'quota', window + 1)).toBe(false);
+      await store.releaseNotice(id, 'busy', new Date(t0));
+      expect(await claim(id, 'busy', 120_000)).toBe(false);
+      await store.releaseNotice(id, 'busy', new Date(t0 + 60_000));
+      expect(await claim(id, 'busy', 120_000)).toBe(true);
+    });
+
     it('keeps setup sessions and finds one by its pairing digest', async () => {
       const { id } = await store.createBinding();
       const session = await store.createSetupSession(id, new Date(Date.now() + 3_600_000));
