@@ -1,0 +1,31 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    name: test (Node ${{ matrix.node }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - name: Tests (Postgres 16 from the runner image)
+        run: npm test
+        env:
+          NOMI_TEST_POSTGRES_BIN: /usr/lib/postgresql/16/bin
+      - run: npm run build
+      - name: Smoke script starts on this Node (no address given, so it prints usage and exits 2)
+        run: node scripts/smoke.ts || test $? -eq 2

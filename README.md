@@ -1,61 +1,148 @@
 # Nomi Connector for Chert
 
-Text your existing Nomi over iMessage, then continue the conversation on FaceTime Audio.
+Text your existing Nomi over iMessage, and call it on FaceTime Audio, on a Chert line.
 
-**Status: planning only.** No connector, hosted setup, or live Nomi integration has been implemented or validated yet.
+Every text and every spoken turn goes to the same Nomi main chat through the Nomi API. Nomi keeps the personality, the
+conversation and the memory; the connector only carries words between Chert and Nomi. Chert hosts the connector, the
+Apple line, the media and the speech services, so a person needs no terminal, server, LiveKit account or speech key.
 
-## Goal
+## Setup for a person
 
-Connect a user's existing Nomi companion to Chert's Apple calling and messaging infrastructure. Both channels use the same Nomi main-chat API, keeping Nomi responsible for its personality, conversation, and memory instead of recreating the companion with another model. Cross-channel recall must be verified in the pilot; perfect memory is not promised.
+Open the connector's page and follow the steps:
 
-Chert will host the connector and handle the Apple line, media transport, and speech services. Users should not need a terminal, a LiveKit account, a server, or separate speech-provider keys.
+1. **Sign in with Chert.** Approve the sign-in on Chert's own page. A new person creates a Chert account there; a
+   project without a line gets a free trial line, and Chert verifies the phone by text.
+2. **Add a Chert API key** for the project, so the connector can read and send the line's texts.
+3. **Connect Nomi.** Paste the Nomi API key from the Nomi app: Profile, then Integrations.
+4. **Choose your Nomi** from the list.
+5. **Pair your phone.** Text the code shown on the page to the line from your phone.
 
-## Proposed setup
+The page then shows **Text your Nomi** and **Call your Nomi**, the connection state, limits and costs, and a
+**Disconnect** control that stops all work and removes the stored keys. Conversations already saved in Nomi stay in
+Nomi.
 
-1. **Connect Nomi.** Sign in to Chert and enter a Nomi API key in a secure settings form. Link directly to instructions for finding it under Nomi's Profile → Integrations.
-2. **Choose a companion.** Fetch the account's Nomis and display a name/avatar picker.
-3. **Verify a phone.** Complete Chert's iMessage verification. Once the connector is ready, show the assigned number with **Text your Nomi** and **Call your Nomi** actions.
+## How it works
 
-Display applicable trial limits and costs before activation. Provide connection status and a disconnect/delete-credentials control. The target is a simple setup flow, not a claim that these screens already exist.
-
-## How it will work
-
-| Channel | Proposed flow |
+| Channel | Path |
 | --- | --- |
-| iMessage | Incoming Chert text → existing Nomi's main chat → reply through Chert |
-| FaceTime Audio | Caller speech → transcription → the same Nomi chat → synthesized speech through Chert |
+| iMessage | The owner's text on the Chert line, then the Nomi main chat, then Nomi's reply back through Chert |
+| FaceTime Audio | The owner's speech, then speech to text, then the same Nomi main chat, then text to speech in the call |
 
-The initial voice will be clearly identified as a connector voice. Nomi's public API does not document a native live voice stream; matching the companion's in-app voice is outside the initial scope.
+- **Texts.** Shared and trial lines have no iMessage webhook, so the connector reads the line's newest messages every
+  second while a conversation is going, every few seconds as it goes quiet and every ten seconds after an hour of
+  quiet, and answers each new text from the paired phone, in order, one at a time. Every text is journaled, so a
+  restart never sends a text to Nomi twice, and every reply is sent with an idempotency key, so it is never sent twice.
+  A reply longer than one text goes as up to three texts split between sentences. The connector tells the person about
+  each kind of trouble (Nomi busy, a daily limit, a text too long) at most once in 30 minutes.
+- **Calls.** The connector holds the project's connector binding over Chert's relay, as `chert dev` does. It accepts a
+  call only from the paired phone, opens a LiveKit room, and runs a speech session in it. It greets when Chert reports
+  that FaceTime is ready, in a stock voice that suits the Nomi's gender and is clearly identified as the connector's
+  voice, not Nomi's own voice. The greeting, the short "one moment" cues and a warning about 20 seconds before the
+  call's time runs out are made ahead, so they play at once; replies play as their audio arrives.
+- **Both together.** A call owns the companion while it lasts: texts sent during the call wait and are answered in order
+  when it ends. Nomi refuses overlapping requests, so the connector never sends two at once.
+- **Failures are told plainly.** A busy Nomi is retried after a pause; a revoked key, a daily limit, an over-long text or
+  a lost answer from Nomi is reported to the person by a short text that starts with `Chert:`. A text whose fate at Nomi
+  is unknown is never sent again.
 
-## Initial scope
+## Scope
 
-- One Nomi per Chert project and one verified owner phone.
-- Incoming text iMessages and owner-initiated FaceTime Audio calls.
-- Ordered requests across both channels, with texts queued during calls.
-- Secure credential storage, visible error states, and safe disconnect.
-- No animated video, photo understanding, group conversations, proactive messages, or agent-initiated calls.
+In: one Nomi per Chert project, one paired owner phone, incoming texts, owner-initiated FaceTime Audio calls.
 
-## Delivery summary
+Out: video, photos and files, group chats, messages or calls started by the Nomi, Nomi's own in-app voice.
 
-1. Build the shared Nomi connection and secure account binding.
-2. Launch the iMessage reply loop first.
-3. Add FaceTime Audio using Chert's existing LiveKit bridge.
-4. Validate continuity, delays, interruptions, recovery, and cleanup.
-5. Package the three-step setup and invite a small pilot group.
+## Limits and costs
 
-**Acceptance demo:** text Nomi a harmless detail, call and ask about it, then text a follow-up. Confirm the exchanges reach the intended Nomi's main chat and that the line is reusable after hangup.
+Nomi's plan limits apply (daily messages; 400 characters per message on a free plan, 800 with a subscription). Chert's
+plan limits apply independently: a free trial includes limited call minutes, and on a trial a line replies only within
+24 hours of the phone's last text. Speech services are covered by the hosted connector.
 
-See [PLAN.md](PLAN.md) for implementation stages, acceptance criteria, and open decisions.
+## Run it
 
-## Cost and availability
+```sh
+cp .env.example .env      # fill CONNECTOR_SEAL_KEY at least
+npm ci
+npm test
+npm run build && node --env-file=.env dist/src/main.js
+```
 
-Nomi account quotas, Chert plan limits, and speech/hosting usage apply independently. A free Chert trial does not make the complete integration free indefinitely. Final pricing and platform availability must be checked before launch.
+Configuration is described in `.env.example`. Without `DATABASE_URL` state is kept in memory, which is only for local
+runs. Without the LiveKit and OpenAI settings the connector serves texts only.
+
+Deployment is one container (`Dockerfile`) with Postgres. See [Operations](#operations) before the first deploy.
+
+## Operations
+
+**One replica, no deploy overlap.** Run exactly one replica, and set the service so the old deployment stops before the
+new one starts. A connector binding has one holder at a time: a second process would fence the first. Give the process
+a short drain on stop; it closes its relay sockets first, so the next one takes the line at once.
+
+**Health.** `GET /healthz` answers `200 {"ok":true}` while the process serves HTTP. It touches nothing else, so it is
+the platform's health check.
+
+**Readiness.** `GET /readyz` answers `200` when the store answers a trivial query within 2 seconds, and `503` when it
+does not. The body is only `{"ok":...,"store":"ok"|"timeout"|"error"}`. One check runs at a time and its answer is
+reused for a second, so frequent probes cost the store at most one query a second.
+
+**Operator view.** Set `OPERATOR_TOKEN` (32 characters or more) and send it as `Authorization: Bearer <token>`.
+Without it, or with any other value, the operator routes answer 404.
+
+- `GET /operator/summary`: totals in short form. Bindings by state and attention reason; texts of the last 24 hours by
+  final state (open, replied, uncertain, reply unknown, failed, expired, skipped); replies by Chert state (sent,
+  pending, unknown); calls of the last 24 hours by state, with the median and max of each call metric (`turns`,
+  `greeting_ms`, `first_audio_p50_ms`, `nomi_p50_ms` and the others); running message loops and line holders; uptime
+  and the build commit.
+- `GET /operator/bindings`: the same in full (failures and uncertain texts by outcome code, calls by end reason, Chert's
+  reply states), plus each binding's id, state and reason.
+
+Both carry counts and codes only: no phone number, no Nomi name, no words, no credential. The commit comes from
+`RAILWAY_GIT_COMMIT_SHA`, else `BUILD_COMMIT`, when either holds a git commit id.
+
+**Smoke test after a deploy.**
+
+```sh
+node scripts/smoke.ts https://connector.example.com
+OPERATOR_TOKEN=... node scripts/smoke.ts https://connector.example.com   # also checks the operator route with it
+```
+
+It checks health and readiness, the home page's content security policy and security headers, that a cross-origin
+POST to `/setup/start` is refused with 403, and that the operator routes answer 404 without the token. It prints PASS,
+FAIL or SKIP for each check, never the token, and exits 1 when a check fails. Node 22.18 or newer runs it directly.
+
+**Rotating the seal key.** The highest key version seals; every configured version opens. To rotate from version 1 to 2:
+
+1. Make a key: `openssl rand -base64 32`.
+2. Move the current key to `CONNECTOR_SEAL_KEY_V1`, set the new key as `CONNECTOR_SEAL_KEY` with
+   `CONNECTOR_SEAL_KEY_VERSION=2`, and deploy. The new version must be the highest one configured.
+3. New values are sealed with version 2. A stored credential sealed with version 1 still opens, and is sealed again with
+   version 2 when it is next read. Ready bindings, setups in progress, status pages and live pairing codes keep working:
+   the setup cookie, form tokens and pairing codes derive from the lowest version configured, which is still 1.
+4. Remove `CONNECTOR_SEAL_KEY_V1` only when no stored value starts with `v1.` (`binding_secrets.sealed`, the
+   `*_sealed` columns of `inbound_messages` and `setup_sessions`). A value whose key is gone does not open. Removing
+   it moves the setup cookies to the next lowest version, which signs everyone out once.
+
+**Session key.** To keep people signed in through every rotation, set `CONNECTOR_SESSION_KEY` (32 random bytes in
+base64, `openssl rand -base64 32`). It then signs setup cookies, form tokens and pairing codes instead of a seal key.
+Setting it, or changing it, signs everyone out once and ends live pairing codes; ready bindings keep working.
+
+## Security
+
+- Nomi keys, Chert credentials and the owner phone are sealed at rest with AES-256-GCM, each bound to its binding and
+  field. Message text is kept sealed only until Nomi takes it, and a reply only until Chert takes it.
+- Logs carry identifiers, states, timings and reason codes only: never a credential, a phone number or any words.
+- The setup page uses a signed, HttpOnly cookie, checks the origin of every form post, and sends a strict content
+  security policy.
+- Signing in again to a paired Nomi shows its status and allows a disconnect. Changing a key or the Nomi first needs a
+  code texted from the paired phone; only a Chert API key that Chert stopped accepting may be replaced without one. The
+  paired phone gets a text for every such change and for a disconnect.
+- Starting a sign-in is limited per client address (the first `X-Forwarded-For` address) and in total, and a setup
+  that Chert never approved is closed after an hour.
+
+## Development
+
+See [AGENTS.md](AGENTS.md) for the layout, the commands, and the invariants the tests protect.
 
 ## References
 
-- [Nomi API getting started](https://api.nomi.ai/docs/)
-- [Nomi main-chat endpoint](https://api.nomi.ai/docs/reference/post-v1-nomis-id-chat/)
-- [Nomi integration partnerships](https://nomi.ai/nomi-ai-companion-api-partnerships/)
-- [Chert FaceTime documentation](https://docs.trychert.com/facetime/introduction)
-
-Plan recorded November 30, 2026. This repository currently contains documentation only.
+- [Nomi API](https://api.nomi.ai/docs/)
+- [Chert documentation](https://docs.trychert.com)
