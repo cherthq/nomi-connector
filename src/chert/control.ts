@@ -63,6 +63,27 @@ export const allowanceSchema = z.object({
 }).passthrough();
 export type Allowance = z.infer<typeof allowanceSchema>;
 
+const onboardingSchema = z.object({
+  id: uuid,
+  status: z.enum(['awaiting_verification', 'ready', 'demo_running', 'complete', 'cancelled', 'expired']),
+  expires_at: z.string(),
+  verification_url: z.string().url(),
+  line: z.object({ id: z.string().nullish(), receiving_number: z.string().nullish() }).nullish(),
+});
+
+/**
+ * A Shared trial onboarding session. `awaiting_verification`: the person verifies their phone on `verificationUrl`.
+ * `ready`, `demo_running` and `complete` all mean the phone is verified and the line is the project's.
+ */
+export interface Onboarding {
+  id: string;
+  status: z.infer<typeof onboardingSchema>['status'];
+  expiresAt: string;
+  verificationUrl: string;
+  lineId: string | null;
+  receivingNumber: string | null;
+}
+
 export interface LoginStart {
   deviceCode: string; userCode: string; verificationUrl: string; verificationUrlComplete: string; expiresIn: number; interval: number;
 }
@@ -187,6 +208,29 @@ export class ChertControl {
     if (['ended', 'failed', 'rejected'].includes(result.data.status)) return 'terminal';
     return result.data.status === 'active' && result.data.facetime_call_events.some(e => e.event_type === 'bridge_ready' && e.source === 'worker')
       ? 'ready' : 'waiting';
+  }
+
+  /**
+   * Gives a project without a usable line a Shared trial line, and starts the phone verification for it. The same key
+   * returns the same session, so a retry after a lost answer is safe.
+   */
+  async startOnboarding(login: string, project: string, idempotencyKey: string): Promise<Onboarding> {
+    return this.onboarding(await this.request('POST', '/api/v1/onboarding', { token: login, project, body: {}, idempotencyKey }));
+  }
+
+  async getOnboarding(login: string, project: string, id: string): Promise<Onboarding> {
+    return this.onboarding(await this.request('GET', `/api/v1/onboarding/${encodeURIComponent(id)}`, { token: login, project }));
+  }
+
+  private onboarding(data: unknown): Onboarding {
+    const parsed = onboardingSchema.safeParse(data);
+    if (!parsed.success) throw new ChertError('invalid', 200, 'response_invalid');
+    // The verification page must be Chert's own.
+    if (new URL(parsed.data.verification_url).origin !== new URL(this.origin).origin) throw new ChertError('invalid', 200, 'onboarding_origin_mismatch');
+    return {
+      id: parsed.data.id, status: parsed.data.status, expiresAt: parsed.data.expires_at, verificationUrl: parsed.data.verification_url,
+      lineId: parsed.data.line?.id ?? null, receivingNumber: parsed.data.line?.receiving_number ?? null,
+    };
   }
 
   // Project API key (ftk_): Shared and trial messages.
