@@ -899,3 +899,11 @@ export function renderNotFound(nonce: string): string {
     content: '<h1>Not found</h1><p class="lead">This page does not exist.</p><div class="actions"><a class="btn primary" href="/">Go to the start</a></div>',
   });
 }
+
+/** A page that failed on our side. Nothing about the failure is shown; the log has its code. */
+export function renderServerError(nonce: string): string {
+  return layout({
+    title: 'Something went wrong', nonce, csrf: '', attrs: ' data-step="none" data-poll="0"', voice: null, notes: notes(null),
+    content: '<h1>Something went wrong</h1><p class="lead">This page could not load. Try again in a moment.</p><div class="actions"><a class="btn primary" href="/">Go to the start</a></div>',
+  });
+}

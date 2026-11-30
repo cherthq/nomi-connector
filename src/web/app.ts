@@ -9,7 +9,7 @@ import { compactSummary, type Ops } from '../ops.js';
 import type { Sealer } from '../seal.js';
 import type { SetupSession } from '../store/types.js';
 import { ASSET_CACHE, ASSETS } from './assets.js';
-import { renderNotFound, renderPage } from './pages.js';
+import { renderNotFound, renderServerError, renderPage } from './pages.js';
 
 /**
  * The connector's own web page: setup, status, disconnect, avatars, health and readiness checks, and read-only operator
@@ -112,7 +112,7 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
   app.onError((error, c) => {
     log.error('web_error', { path: c.req.path, error });
     return c.req.method === 'GET' && !c.req.path.endsWith('.json')
-      ? c.html(renderNotFound(c.get('nonce') ?? '').replace('Not found', 'Something went wrong'), 500)
+      ? c.html(renderServerError(c.get('nonce') ?? ''), 500)
       : c.json({ ok: false, error: BROKEN }, 500);
   });
 

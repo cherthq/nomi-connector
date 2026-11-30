@@ -76,6 +76,18 @@ async function signInOverHttp(h: Harness, b: Browser, next = 'chert_key'): Promi
 }
 
 describe('setup over HTTP', () => {
+  it('shows a server failure as its own page, not as Not found, and reveals nothing about it', async () => {
+    const h = harness();
+    h.setup.view = async () => { throw new Error('store unreachable at 10.0.0.1'); };
+    const res = await h.app.request('/');
+    expect(res.status).toBe(500);
+    const html = await res.text();
+    expect(html).toContain('<h1>Something went wrong</h1>');
+    expect(html).toContain('<title>Something went wrong</title>');
+    expect(html).not.toContain('Not found');
+    expect(html).not.toContain('10.0.0.1');
+  });
+
   it('walks every step to a ready status page and a disconnect, and never shows a secret', async () => {
     const h = harness({ voice: true });
     const b = new Browser(h);
