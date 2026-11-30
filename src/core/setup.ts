@@ -73,6 +73,8 @@ export const SAY = {
   phoneUnproven: 'Confirm your phone first: get a code on this page and text it from your paired phone.',
 } as const;
 
+/** What changed on a paired binding, for the text that tells its owner. */
+type OwnerChange = 'nomi' | 'nomi_key' | 'chert_key' | 'disconnected';
 /** How many live confirmation codes one binding keeps in memory: one per session that asked. */
 const CONFIRM_CODES_PER_BINDING = 8;
 
@@ -292,6 +294,7 @@ export class SetupService {
   private readonly armed = new Bounded<Map<string, { sessionId: string; expiresAt: number }>>(CACHE_LIMIT);
   /** Texts that proved a phone, so the loop seeing them again still keeps them from Nomi. */
   private readonly confirmedTexts = new Bounded<true>(CACHE_LIMIT);
+  private noticeSeq = 0;
   private readonly nomiCache = new Bounded<{ at: number; nomis: Nomi[] }>(CACHE_LIMIT);
   private readonly avatarCache = new Bounded<{ at: number; avatar: { contentType: string; bytes: Buffer } | undefined }>(CACHE_LIMIT);
   private readonly allowanceCache = new Bounded<{ at: number; allowance: Allowance | undefined }>(CACHE_LIMIT);
@@ -734,7 +737,7 @@ export class SetupService {
   /**
    * Step 2, or a fix later: the project API key that reads and sends texts. A session that has not proved the phone may
    * replace only a key Chert stopped accepting: without a working key no text can prove the phone, and a new key must
-   * read this same project, so it moves nothing to anyone else.
+   * read this same project, so it moves nothing to anyone else. The owner is told either way.
    */
   async setChertApiKey(session: SetupSession, raw: string): Promise<void> {
     const key = raw.trim();
@@ -751,9 +754,11 @@ export class SetupService {
         this.deps.log.warn('setup_chert_key_refused', { binding_id: binding.id, kind: error instanceof ChertError ? error.kind : 'error' });
         throw new SetupError('chert_key_refused', chertKeySentence(error));
       }
+      const previous = binding.state === 'setup' ? undefined : await this.secret(binding.id, 'chert_api_key');
       await this.deps.secrets.set(binding.id, 'chert_api_key', key);
       if (binding.state === 'needs_attention' && binding.reason === 'chert_key_invalid') await this.backToReady(binding);
       this.deps.log.info('setup_chert_key_saved', { binding_id: binding.id });
+      if (binding.state !== 'setup' && previous !== key) await this.notifyOwner(binding, 'chert_key', previous);
     });
   }
 
@@ -778,6 +783,7 @@ export class SetupService {
         throw new SetupError('nomi_key_refused', nomiErrorSentence(error));
       }
       if (!nomis.length) throw new SetupError('nomi_none', SAY.nomiNone);
+      const previous = binding.state === 'setup' ? undefined : await this.secret(binding.id, 'nomi_api_key');
       await this.deps.secrets.set(binding.id, 'nomi_api_key', key);
       this.nomiCache.set(binding.id, { at: this.now(), nomis });
       this.dropAvatars(binding.id);
@@ -793,6 +799,7 @@ export class SetupService {
         this.deps.hooks.bindingChanged(binding.id);
       }
       this.deps.log.info('setup_nomi_key_saved', { binding_id: binding.id, count: nomis.length });
+      if (binding.state !== 'setup' && previous !== key) await this.notifyOwner(binding, 'nomi_key');
     });
   }
 
@@ -865,6 +872,7 @@ export class SetupService {
       await this.deps.store.updateBinding(binding.id, { nomiId: nomi.uuid, nomiName: nomi.name });
       if (binding.state === 'needs_attention' && (binding.reason === 'nomi_missing' || binding.reason === 'nomi_key_invalid')) await this.backToReady(binding);
       this.deps.log.info('setup_nomi_chosen', { binding_id: binding.id, nomi_id: nomi.uuid });
+      if (binding.state !== 'setup' && binding.nomiId !== nomi.uuid) await this.notifyOwner({ ...binding, nomiName: nomi.name }, 'nomi');
     });
   }
 
@@ -1037,7 +1045,7 @@ export class SetupService {
     }
   }
 
-  // Proving the paired phone again.
+  // Proving the paired phone again, and telling its owner about changes.
 
   /**
    * A code for a session that reached a paired binding by signing in again: texted from the paired phone, it proves
@@ -1136,6 +1144,51 @@ export class SetupService {
     }
   }
 
+  /**
+   * Texts the owner of a paired binding that its Nomi, a key, or the binding itself changed, with a link to this page.
+   * Never names a key. Best effort: sent with the binding's Chert key, else with `otherKey` (the key it replaced, or
+   * the one that replaced it), and retried once with the same idempotency key when Chert's answer was lost.
+   */
+  private async notifyOwner(binding: Binding, change: OwnerChange, otherKey?: string): Promise<void> {
+    const { control, log } = this.deps;
+    if ((binding.state !== 'ready' && binding.state !== 'needs_attention') || !binding.chertProjectId || !binding.chertLineId) return;
+    const phone = await this.secret(binding.id, 'owner_phone');
+    const keys = [...new Set([await this.secret(binding.id, 'chert_api_key'), otherKey])].filter((k): k is string => Boolean(k));
+    if (!phone || !keys.length) return;
+    const text = `Chert: ${this.changeSentence(binding, change)}`;
+    this.noticeSeq += 1;
+    const idempotencyKey = `nomi-change-${this.deps.sealer.digest(`${binding.id}:${change}:${this.now()}:${this.noticeSeq}`, 'owner-notice')}`;
+    for (const apiKey of keys) {
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        try {
+          await control.sendSharedMessage(apiKey, binding.chertProjectId, { lineId: binding.chertLineId, recipient: phone, text }, idempotencyKey);
+          log.info('setup_owner_notified', { binding_id: binding.id, change });
+          return;
+        } catch (error) {
+          if (error instanceof ChertError && error.ambiguous && attempt < 2) continue;
+          log.warn('setup_owner_notice_failed', { binding_id: binding.id, change, kind: error instanceof ChertError ? error.kind : 'error' });
+          if (!(error instanceof ChertError && (error.kind === 'unauthorized' || error.kind === 'forbidden'))) return;
+          break;
+        }
+      }
+    }
+  }
+
+  private changeSentence(binding: Binding, change: OwnerChange): string {
+    const page = this.deps.config.publicOrigin;
+    const ask = (what: string) => `If you did not ${what}, open ${page} to check it.`;
+    switch (change) {
+      case 'nomi':
+        return `${binding.nomiName ?? 'Another Nomi'} now answers your texts${this.voice ? ' and calls' : ''} on this line. ${ask('choose this')}`;
+      case 'nomi_key':
+        return `The Nomi API key of your Nomi link on this line was replaced. ${ask('do this')}`;
+      case 'chert_key':
+        return `The Chert API key of your Nomi link on this line was replaced. ${ask('do this')}`;
+      case 'disconnected':
+        return `Your Nomi was disconnected from this line, so texts${this.voice ? ' and calls' : ''} here no longer reach it. To link it again, open ${page}.`;
+    }
+  }
+
   // Status, fixes and disconnect.
 
   /** Tries again to hold the line for calls (after `line_taken`, `line_unavailable` or a new sign-in). */
@@ -1178,6 +1231,8 @@ export class SetupService {
           if (await store.transitionInbound(bindingId, message.chertMessageId, ['queued'], { state: 'skipped', outcome: 'disconnected', textSealed: null })) skipped += 1;
         }
       }
+      // The owner hears of it while the line and the key to text them are still here; a setup never paired has no owner.
+      await this.notifyOwner(binding, 'disconnected');
       await store.clearSecrets(bindingId);
       this.nomiCache.delete(bindingId);
       this.allowanceCache.delete(bindingId);

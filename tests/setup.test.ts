@@ -797,3 +797,63 @@ describe('a session that signs in again to a paired binding', () => {
     expect((await refusal(h.setup.setChertApiKey(again, TOKENS.apiKey))).code).toBe('phone_unproven');
   });
 });
+
+describe('owner notices', () => {
+  const NOMI_KEY_2 = '66666666-6666-4666-8666-666666666666';
+  const CHERT_KEY_2 = `ftk_${'M'.repeat(64)}`;
+  const notices = (h: Harness) => h.chert.find('POST', '/api/v1/shared-messages').filter(c => !String(c.body.text).startsWith('Paired with'));
+
+  it('texts the owner when the Nomi, the Nomi key or the Chert key changes, and on disconnect, naming no key', async () => {
+    const h = harness({ voice: true });
+    const session = await ready(h);
+    h.nomi.keys.add(NOMI_KEY_2);
+    h.chert.apiKeys.set(CHERT_KEY_2, 200);
+
+    // The same key again changes nothing.
+    await h.setup.setNomiKey(session, NOMI_KEY);
+    await h.setup.setChertApiKey(session, TOKENS.apiKey);
+    expect(notices(h)).toHaveLength(0);
+
+    await h.setup.setNomiKey(session, NOMI_KEY_2);
+    await h.store.updateBinding(session.bindingId, { state: 'needs_attention', reason: 'nomi_missing' });
+    await h.setup.chooseNomi(session, NOMI_B);
+    await h.setup.setChertApiKey(session, CHERT_KEY_2);
+    await h.setup.disconnect(session.bindingId);
+
+    const sent = notices(h);
+    expect(sent.map(c => c.body.text)).toEqual([
+      'Chert: The Nomi API key of your Nomi link on this line was replaced. If you did not do this, open http://localhost:8080 to check it.',
+      'Chert: Bo now answers your texts and calls on this line. If you did not choose this, open http://localhost:8080 to check it.',
+      'Chert: The Chert API key of your Nomi link on this line was replaced. If you did not do this, open http://localhost:8080 to check it.',
+      'Chert: Your Nomi was disconnected from this line, so texts and calls here no longer reach it. To link it again, open http://localhost:8080.',
+    ]);
+    for (const call of sent) {
+      expect(call.body).toMatchObject({ line_id: LINE, recipient: OWNER_PHONE });
+      expect(call.project).toBe(PROJECT);
+      expect(call.idempotency).toMatch(/^nomi-change-[A-Za-z0-9_-]{20,}$/);
+      expect(JSON.stringify(call.body)).not.toMatch(CREDENTIAL_PATTERN);
+      for (const secret of [NOMI_KEY, NOMI_KEY_2]) expect(JSON.stringify(call.body)).not.toContain(secret);
+    }
+    expect(new Set(sent.map(c => c.idempotency)).size).toBe(sent.length);
+    expect(await h.store.getSecret(session.bindingId, 'chert_api_key')).toBeUndefined();
+  });
+
+  it('sends with the new Chert key when the old one no longer works', async () => {
+    const h = harness();
+    const session = await ready(h);
+    h.chert.apiKeys.set(CHERT_KEY_2, 200);
+    h.chert.apiKeys.set(TOKENS.apiKey, 401);
+    await h.store.updateBinding(session.bindingId, { state: 'needs_attention', reason: 'chert_key_invalid' });
+    await h.setup.setChertApiKey(session, CHERT_KEY_2);
+    const sent = notices(h);
+    expect(sent.at(-1)!.auth).toBe(`Bearer ${CHERT_KEY_2}`);
+    expect(sent.at(-1)!.body.text).toContain('Chert API key');
+  });
+
+  it('texts no one for a setup that was never paired', async () => {
+    const h = harness();
+    const { session } = await atPair(h);
+    await h.setup.disconnect(session.bindingId);
+    expect(h.chert.find('POST', '/api/v1/shared-messages')).toHaveLength(0);
+  });
+});
