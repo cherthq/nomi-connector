@@ -358,6 +358,60 @@ describe('poll cadence', () => {
   });
 });
 
+describe('gentle with Chert', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('backs off with jitter while the list read fails, and returns to the normal cadence after a success', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let failure: ChertError | undefined = new ChertError('server', 503, undefined);
+    const randoms = [0.5, 0, 0.999, 0.5, 0.5, 0.5, 0.5];
+    const h = harness({ random: () => randoms.shift() ?? 0.5, list: async () => { if (failure) throw failure; return []; } });
+    const binding = await h.readyBinding();
+    const loop = new MessageLoop(h.deps, binding);
+    loop.start(2_000);
+    const delays: number[] = [];
+    for (let i = 0; i < 6; i += 1) { await loop.pollOnce(); delays.push(loop.pollDelayMs()); }
+    expect(delays).toEqual([2_000, 7_996, 12_000, 24_000, 45_000, 45_000]);
+    expect(h.logs.filter(l => l.includes('"chert_read_failed"'))).toHaveLength(6);
+    failure = undefined;
+    await loop.pollOnce();
+    expect(loop.pollDelayMs()).toBe(2_000);
+    expect(h.logs.join('\n')).toMatch(/"chert_read_recovered".*"failures":6/);
+    loop.stop();
+  });
+
+  it('reads a failing list a handful of times a minute instead of every tick', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const h = harness({ random: () => 0.5, list: async () => { throw new ChertError('rate_limited', 429, undefined); } });
+    const loop = new MessageLoop(h.deps, await h.readyBinding('setup'));
+    loop.start(2_000);
+    await vi.advanceTimersByTimeAsync(60_000);
+    // At 0.5 s, 3.5 s, 9.5 s, 21.5 s and 45.5 s: five reads, where a fast setup cadence would have made sixty.
+    expect(h.reads).toBe(5);
+    loop.stop();
+  });
+
+  it('waits at least as long as Chert asks with Retry-After, for the list and for a reply', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let limited = true;
+    const h = harness({
+      list: async () => { throw new ChertError('rate_limited', 429, undefined, 30_000); },
+      send: async () => { if (limited) { limited = false; throw new ChertError('rate_limited', 429, undefined, 20_000); } return { id: 'out', state: 'pending' }; },
+    });
+    const binding = await h.readyBinding();
+    const loop = new MessageLoop(h.deps, binding);
+    loop.start(2_000);
+    await loop.pollOnce();
+    expect(loop.pollDelayMs()).toBe(30_000);
+    loop.stop();
+
+    const sender = new MessageLoop({ ...h.deps, control: { ...h.deps.control, listSharedMessages: async () => [h.inbound('m1', 'hi', T0)] } as unknown as typeof h.deps.control }, binding);
+    await sender.pollOnce();
+    expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ state: 'reply_pending', notBefore: new Date(T0 + 20_000) });
+    sender.stop();
+  });
+});
+
 describe('delivery states', () => {
   it('reads Chert\'s state of a sent reply back into the journal, and never sends again because of it', async () => {
     const h = harness();

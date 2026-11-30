@@ -14,7 +14,8 @@ export const CHERT_MAX_TEXT = 4000;
 export type ChertErrorKind = 'unauthorized' | 'forbidden' | 'not_found' | 'conflict' | 'invalid' | 'rate_limited' | 'server' | 'network';
 
 export class ChertError extends Error {
-  constructor(readonly kind: ChertErrorKind, readonly status: number | undefined, readonly code: string | undefined) {
+  /** `retryAfterMs`: how long Chert asked the caller to wait (its Retry-After header), when it said. */
+  constructor(readonly kind: ChertErrorKind, readonly status: number | undefined, readonly code: string | undefined, readonly retryAfterMs?: number) {
     super(`chert ${kind}${code ? ` (${code})` : ''}`);
     this.name = 'ChertError';
   }
@@ -297,8 +298,20 @@ export class ChertControl {
     const status = response.status;
     const kind: ChertErrorKind = status === 401 ? 'unauthorized' : status === 403 ? 'forbidden' : status === 404 || status === 405 ? 'not_found'
       : status === 409 ? 'conflict' : status === 429 ? 'rate_limited' : status >= 500 ? 'server' : 'invalid';
-    return new ChertError(kind, status, code);
+    return new ChertError(kind, status, code, retryAfterMs(response.headers.get('retry-after')));
   }
+}
+
+/** The longest wait a Retry-After may ask for; a larger value is taken as this. */
+export const MAX_RETRY_AFTER_MS = 10 * 60_000;
+
+/** A Retry-After header (seconds, or an HTTP date) as milliseconds from `now`; undefined when absent, past or unreadable. */
+export function retryAfterMs(value: string | null, now = Date.now()): number | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  const ms = /^\d+$/.test(trimmed) ? Number(trimmed) * 1000 : Date.parse(trimmed) - now;
+  if (!Number.isFinite(ms) || ms <= 0) return undefined;
+  return Math.min(ms, MAX_RETRY_AFTER_MS);
 }
 
 /** The last four digits of a phone, or of a masked recipient such as `•••1234`. */

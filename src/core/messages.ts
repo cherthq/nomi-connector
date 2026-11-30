@@ -56,6 +56,12 @@ export const POLL_IDLE_MS = 10_000;
 /** Idle tier after this long without a text in or out. */
 export const POLL_IDLE_AFTER_MS = 60 * 60_000;
 const DEFAULT_POLL_MS = 2_000;
+/**
+ * After a failed list read the next read waits a random time in the upper half of a window that doubles from twice the
+ * normal interval up to this cap, so a struggling Chert is not read every tick and loops do not retry in step. A
+ * Retry-After from Chert is a floor. The first success returns the loop to its normal cadence.
+ */
+export const READ_BACKOFF_CAP_MS = 60_000;
 
 /** Texts older than this when their turn comes are not passed to Nomi: the conversation has moved on. */
 export const MAX_QUEUE_AGE_MS = 30 * 60_000;
@@ -130,6 +136,9 @@ export class MessageLoop {
   private normalMs = DEFAULT_POLL_MS;
   /** When a text last came in or went out; the cadence follows it. A new loop starts at the normal cadence. */
   private lastActivity: number;
+  /** Failed list reads in a row, and the wait chosen after the last one. */
+  private readFailures = 0;
+  private retryDelayMs = 0;
   /** Ids already offered to pairing while the binding is in setup; setup texts are not journaled. */
   private readonly seenInSetup = new Set<string>();
   /** Chert's delivery state of each outbound text in the last list read, so the journal is read only on a change. */
@@ -170,6 +179,7 @@ export class MessageLoop {
 
   /** How long the loop waits before its next read of Chert's list. */
   pollDelayMs(): number {
+    if (this.readFailures > 0) return this.retryDelayMs;
     const fast = Math.min(POLL_FAST_MS, this.normalMs);
     if (this.binding.state === 'setup') return fast;
     const quiet = this.now() - this.lastActivity;
@@ -222,6 +232,10 @@ export class MessageLoop {
       } catch (error) {
         await this.onChertFailure(error, 'poll');
         return false;
+      }
+      if (this.readFailures > 0) {
+        this.deps.log.info('chert_read_recovered', { binding_id: binding.id, failures: this.readFailures });
+        this.readFailures = 0;
       }
       const fresh = items
         .filter(m => m.direction === 'inbound')
@@ -446,7 +460,7 @@ export class MessageLoop {
           return true;
         }
         await store.transitionInbound(binding.id, message.chertMessageId, ['reply_pending'],
-          { attempts, notBefore: new Date(this.now() + backoff(attempts, 2_000, 60_000)) });
+          { attempts, notBefore: new Date(this.now() + Math.max(backoff(attempts, 2_000, 60_000), error.retryAfterMs ?? 0)) });
         return true;
       }
       await store.transitionInbound(binding.id, message.chertMessageId, ['reply_pending'],
@@ -498,8 +512,12 @@ export class MessageLoop {
       await this.needsAttention(this.binding, 'chert_key_invalid');
       return;
     }
+    this.readFailures += 1;
+    const window = Math.min(READ_BACKOFF_CAP_MS, this.normalMs * 2 ** this.readFailures);
+    this.retryDelayMs = Math.max(Math.round(window * (0.5 + 0.5 * this.random())), error instanceof ChertError ? error.retryAfterMs ?? 0 : 0);
     this.deps.log.warn('chert_read_failed', {
       binding_id: this.binding.id, during, kind: error instanceof ChertError ? error.kind : 'error', code: error instanceof ChertError ? error.code : undefined,
+      failures: this.readFailures, retry_in_ms: this.retryDelayMs,
     });
   }
 }
