@@ -132,6 +132,11 @@ Setting it, or changing it, signs everyone out once and ends live pairing codes;
 - Logs carry identifiers, states, timings and reason codes only: never a credential, a phone number or any words.
 - The setup page uses a signed, HttpOnly cookie, checks the origin of every form post, and sends a strict content
   security policy.
+- Signing in again to a paired Nomi shows its status and allows a disconnect. Changing a key or the Nomi first needs a
+  code texted from the paired phone; only a Chert API key that Chert stopped accepting may be replaced without one. The
+  paired phone gets a text for every such change and for a disconnect.
+- Starting a sign-in is limited per client address (the first `X-Forwarded-For` address) and in total, and a setup
+  that Chert never approved is closed after an hour.
 
 ## Development
 
