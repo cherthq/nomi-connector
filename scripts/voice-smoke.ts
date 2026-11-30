@@ -84,9 +84,12 @@ function rms(frame: AudioFrame): number {
 /** Watches the agent's audio and records when each audible stretch starts. */
 class AgentEar {
   readonly starts: number[] = [];
+  /** True once the caller hears the agent's track at all. */
+  subscribed = false;
   private lastAudible = 0;
 
   listen(track: RemoteTrack): void {
+    this.subscribed = true;
     void (async () => {
       for await (const frame of new AudioStream(track, SAMPLE_RATE, 1)) {
         const now = performance.now();
@@ -180,7 +183,9 @@ async function main(): Promise<boolean> {
     const source = new AudioSource(SAMPLE_RATE, 1);
     await caller.localParticipant!.publishTrack(LocalAudioTrack.createAudioTrack('caller', source), new TrackPublishOptions({ source: TrackSource.SOURCE_MICROPHONE }));
 
-    // What bridge_ready would trigger.
+    // What bridge_ready would trigger. The line reports it once the bridge carries audio both ways, so the greeting
+    // waits for the caller to hear the agent's track.
+    results.agent_track_heard = await until(() => ear.subscribed, 5000);
     const greetAt = performance.now();
     call.greet();
     const greeted = await until(() => ear.firstAfter(greetAt) !== undefined, 10_000);
@@ -227,7 +232,7 @@ async function main(): Promise<boolean> {
     await rooms.deleteRoom(room).then(() => { results.room_deleted = true; }, () => { results.room_deleted = false; });
     results.room_delete_ms = Math.round(performance.now() - t);
   }
-  const checks = ['greeting_audible', 'turn1_transcribed', 'turn1_audible', 'turn1_heard_words', 'turn2_transcribed', 'turn2_reply_audible', 'turn2_cue_before_reply', 'notice_audible', 'room_deleted'];
+  const checks = ['agent_track_heard', 'greeting_audible', 'turn1_transcribed', 'turn1_audible', 'turn1_heard_words', 'turn2_transcribed', 'turn2_reply_audible', 'turn2_cue_before_reply', 'notice_audible', 'room_deleted'];
   return checks.every(name => results[name] === true) && results.session_turns === 2 && results.session_thinking_cues === 1 && results.session_notices === 1;
 }
 
