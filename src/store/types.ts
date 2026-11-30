@@ -126,11 +126,17 @@ export interface SetupSession {
   pairingExpiresAt: Date | null;
   /** Sealed trial line request (Chert onboarding id, its state and the idempotency key), so a reload resumes it. */
   onboardingSealed: string | null;
+  /**
+   * When this session proved the paired phone: by pairing it, or by a code texted from it after signing in again.
+   * Until then a session of a paired binding sees its status and may disconnect, but changes nothing.
+   */
+  phoneVerifiedAt: Date | null;
   expiresAt: Date;
   createdAt: Date;
 }
 
-export type SetupSessionPatch = Partial<Pick<SetupSession, 'deviceCodeSealed' | 'pairingDigest' | 'pairingExpiresAt' | 'onboardingSealed' | 'expiresAt'>>;
+export type SetupSessionPatch = Partial<Pick<SetupSession,
+  'deviceCodeSealed' | 'pairingDigest' | 'pairingExpiresAt' | 'onboardingSealed' | 'phoneVerifiedAt' | 'expiresAt'>>;
 
 export interface Store {
   migrate(): Promise<void>;
