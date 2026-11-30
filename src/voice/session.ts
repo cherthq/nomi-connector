@@ -7,6 +7,7 @@ import type { Logger } from '../log.js';
 import { CallMetrics } from './metrics.js';
 import { PreparedSpeech } from './prepared.js';
 import { StreamingSpeech, openaiSpeechTransport, type SpeechTransport } from './tts.js';
+import { ThinkingCues } from './speech.js';
 import { answerTurn } from './turn.js';
 import { GENDER_VOICES, voiceFor, type CompanionGender } from './voices.js';
 
@@ -181,6 +182,7 @@ class LiveKitVoiceCall implements VoiceCall {
   private greeted = false;
   private readonly speech: StreamingSpeech;
   private readonly greetingAudio: PreparedSpeech;
+  private readonly cues = new ThinkingCues();
 
   constructor(
     private readonly spec: VoiceCallSpec, private readonly settings: VoiceSettings, voice: string, transport: SpeechTransport,
@@ -288,7 +290,7 @@ class LiveKitVoiceCall implements VoiceCall {
   private turn(text: string, markSent: () => void): ReadableStream<string | typeof FlushSentinel> {
     this.turnEndedAt = this.speechEndedAt ?? Date.now();
     return answerTurn(text, {
-      reply: this.spec.reply, thinkingCueMs: this.settings.thinkingCueMs, flush: FlushSentinel, metrics: this.stats,
+      reply: this.spec.reply, thinkingCueMs: this.settings.thinkingCueMs, thinkingCue: () => this.cues.next(), flush: FlushSentinel, metrics: this.stats,
       settleMs: TURN_SETTLE_MS, onSend: markSent,
     });
   }

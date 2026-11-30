@@ -12,8 +12,22 @@ export function greetingFor(nomiName: string | null | undefined): string {
   return `Hi, this is ${name || 'your Nomi'} on the Chert line. Go ahead.`;
 }
 
-/** Said while a slow reply is on its way. Never sent to Nomi. */
-export const THINKING_CUE = 'Mm, one moment.';
+/** Said while a slow reply is on its way. Short and neutral, in the line's voice. Never sent to Nomi. */
+export const THINKING_CUES: readonly string[] = ['Mm, one moment.', 'Just a second.', 'Hold on a moment.', 'One sec.'];
+
+/** Picks the next thinking cue of a call: varied, and never the same one twice in a row. */
+export class ThinkingCues {
+  private last: string | undefined;
+
+  constructor(private readonly random: () => number = Math.random, private readonly cues: readonly string[] = THINKING_CUES) {}
+
+  next(): string {
+    const choices = this.cues.filter(cue => cue !== this.last);
+    const pick = choices[Math.min(choices.length - 1, Math.floor(this.random() * choices.length))] ?? this.cues[0]!;
+    this.last = pick;
+    return pick;
+  }
+}
 
 const ERROR_LINES: Record<NomiErrorKind, string> = {
   busy: 'Your Nomi is still answering something else. Try again in a moment.',

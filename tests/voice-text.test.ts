@@ -2,7 +2,7 @@ import { ReadableStream } from 'node:stream/web';
 import { describe, expect, it } from 'vitest';
 import { NomiError } from '../src/nomi/client.js';
 import { CallMetrics, percentile } from '../src/voice/metrics.js';
-import { THINKING_CUE, greetingFor, lineForError, speakable } from '../src/voice/speech.js';
+import { THINKING_CUES, ThinkingCues, greetingFor, lineForError, speakable } from '../src/voice/speech.js';
 import { answerTurn } from '../src/voice/turn.js';
 import { unsentUserTurn } from '../src/voice/session.js';
 import { llm } from '@livekit/agents';
@@ -41,6 +41,31 @@ describe('connector lines', () => {
     expect(greetingFor(null)).toBe('Hi, this is your Nomi on the Chert line. Go ahead.');
   });
 
+  it('varies the thinking cue and never says the same one twice in a row', () => {
+    const cues = new ThinkingCues();
+    let last = '';
+    const said = new Set<string>();
+    for (let i = 0; i < 200; i += 1) {
+      const cue = cues.next();
+      expect(cue).not.toBe(last);
+      last = cue;
+      said.add(cue);
+    }
+    expect(said.size).toBe(THINKING_CUES.length);
+    // Even a picker that always draws the first choice alternates.
+    const fixed = new ThinkingCues(() => 0);
+    expect([fixed.next(), fixed.next(), fixed.next()]).toEqual([THINKING_CUES[0], THINKING_CUES[1], THINKING_CUES[0]]);
+    const top = new ThinkingCues(() => 0.999999);
+    expect(top.next()).toBe(THINKING_CUES[THINKING_CUES.length - 1]);
+  });
+
+  it('keeps every thinking cue short and neutral', () => {
+    for (const cue of THINKING_CUES) {
+      expect(cue.length).toBeLessThan(25);
+      expect(cue).not.toMatch(/nomi|I am|I'm/i);
+    }
+  });
+
   it('has a short line for every Nomi failure', () => {
     for (const kind of ['busy', 'rate_limited', 'quota_exhausted', 'unauthorized', 'not_found', 'too_long', 'no_reply', 'uncertain', 'rejected'] as const) {
       const line = lineForError(kind);
@@ -77,8 +102,18 @@ describe('a call turn', () => {
   it('speaks the cue first and flushes it when the reply is slow', async () => {
     const metrics = new CallMetrics();
     const out = await collect(answerTurn('hello', { reply: () => later(150, 'Here I am.'), thinkingCueMs: 30, flush: FLUSH, metrics }));
-    expect(out).toEqual([THINKING_CUE, FLUSH, 'Here I am.']);
+    expect(out).toEqual([THINKING_CUES[0], FLUSH, 'Here I am.']);
     expect(metrics.thinkingCues).toBe(1);
+  });
+
+  it('speaks the cue the call picked, and sends only the caller words to Nomi', async () => {
+    const metrics = new CallMetrics();
+    const sent: string[] = [];
+    const out = await collect(answerTurn('hello', {
+      reply: text => { sent.push(text); return later(120, 'Here.'); }, thinkingCueMs: 20, thinkingCue: () => 'Hold on a moment.', flush: FLUSH, metrics,
+    }));
+    expect(out).toEqual(['Hold on a moment.', FLUSH, 'Here.']);
+    expect(sent).toEqual(['hello']);
   });
 
   it('never speaks the cue when it is off', async () => {
@@ -101,7 +136,7 @@ describe('a call turn', () => {
       reply: () => later(100, 'Long answer.').then(value => { finished = true; return value; }), thinkingCueMs: 20, flush: FLUSH, metrics,
     });
     const reader = stream.getReader();
-    expect((await reader.read()).value).toBe(THINKING_CUE);
+    expect((await reader.read()).value).toBe(THINKING_CUES[0]);
     await reader.cancel();
     await later(150, undefined);
     expect(finished).toBe(true);
