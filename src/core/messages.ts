@@ -33,6 +33,8 @@ export interface MessageLoopDeps {
   nomiFor(binding: Binding): Promise<NomiHandle | undefined>;
   /** Setup's pairing check for a binding still in setup. True when the text paired the phone. */
   tryPair(bindingId: string, message: { id: string; text: string | null; maskedRecipient: string | null; createdAt: Date }): Promise<boolean>;
+  /** Setup's check for a code that proves the owner phone to a page of a ready binding. True: the text is not for Nomi. */
+  tryConfirm?(bindingId: string, message: { id: string; text: string | null; maskedRecipient: string | null; createdAt: Date }): Promise<boolean>;
   /** Tells the supervisor a binding changed state. */
   bindingChanged(bindingId: string): void;
   now?: () => number;
@@ -262,6 +264,11 @@ export class MessageLoop {
       for (const m of fresh) {
         if (m.at.getTime() <= since) continue;
         const text = m.text?.trim() ? m.text : null;
+        if (text !== null && await this.deps.tryConfirm?.(binding.id, { id: m.id, text, maskedRecipient: m.masked_recipient ?? null, createdAt: m.at })) {
+          await this.deps.store.insertInbound({ bindingId: binding.id, chertMessageId: m.id, chertCreatedAt: m.at, state: 'skipped', textSealed: null,
+            replySealed: null, replyChertId: null, replyChertState: null, outcome: 'owner_confirmed', attempts: 0, notBefore: null });
+          continue;
+        }
         const inserted = await this.deps.store.insertInbound({
           bindingId: binding.id, chertMessageId: m.id, chertCreatedAt: m.at, state: 'queued',
           textSealed: text === null ? null : this.deps.secrets.sealBody(binding.id, m.id, 'text', text),

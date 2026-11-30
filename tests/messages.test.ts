@@ -93,6 +93,36 @@ describe('iMessage loop', () => {
     expect(row).toMatchObject({ state: 'replied', textSealed: null, replySealed: null, replyChertId: 'out-1' });
   });
 
+  it('journals a phone confirmation code as skipped and never passes it to Nomi', async () => {
+    const h = harness();
+    const binding = await h.readyBinding();
+    const offered: string[] = [];
+    h.deps.tryConfirm = async (id, message) => { offered.push(`${id}:${message.id}`); return message.text === 'CONF42'; };
+    h.setList([h.inbound('m1', 'CONF42', T0), h.inbound('m2', 'hello', T0 + 1)]);
+    const loop = new MessageLoop(h.deps, binding);
+    await loop.pollOnce();
+    await loop.pollOnce();
+    expect(h.asked).toEqual(['hello']);
+    expect(h.sent.map(s => s.text)).toEqual(['reply to hello']);
+    expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ state: 'skipped', outcome: 'owner_confirmed', textSealed: null });
+    expect(offered).toContain(`${binding.id}:m1`);
+    expect(h.logs.join('\n')).not.toContain('CONF42');
+  });
+
+  it('offers no history, photo or other phone to the confirmation check', async () => {
+    const h = harness();
+    const binding = await h.readyBinding();
+    const offered: string[] = [];
+    h.deps.tryConfirm = async (_id, message) => { offered.push(message.id); return false; };
+    h.setList([
+      h.inbound('old', 'CONF42', T0 - 120_000),
+      h.inbound('photo', null, T0),
+      h.inbound('other', 'CONF42', T0, { masked_recipient: '•••9999' }),
+    ]);
+    await new MessageLoop(h.deps, binding).pollOnce();
+    expect(offered).toEqual([]);
+  });
+
   it('never sends the same text to Nomi twice when Chert lists it again', async () => {
     const h = harness();
     const binding = await h.readyBinding();

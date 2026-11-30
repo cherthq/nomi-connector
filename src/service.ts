@@ -90,6 +90,7 @@ export async function startService(config: Config, log: Logger, overrides: Servi
       store, secrets, control, companions, log, publicOrigin: config.publicOrigin, bindingChanged,
       nomiFor: b => nomiFor(b),
       tryPair: (id, message) => setup.tryPair(id, message),
+      tryConfirm: (id, message) => setup.tryConfirm(id, message),
     }, binding),
     lineHolder: binding => {
       if (!voice || !rooms) return undefined;

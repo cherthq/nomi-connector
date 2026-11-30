@@ -1,6 +1,7 @@
 import { randomInt, timingSafeEqual } from 'node:crypto';
 import {
   ChertError, last4, normalizePhone, type Allowance, type ChertControl, type Line, type LoginPoll, type LoginStart, type Onboarding,
+  type SharedMessage,
 } from '../chert/control.js';
 import { voiceAvailable, type Config } from '../config.js';
 import type { Logger } from '../log.js';
@@ -69,7 +70,11 @@ export const SAY = {
   nomiNone: 'This Nomi account has no Nomis yet. Create one in the Nomi app, then try again.',
   nomiNotInAccount: 'That Nomi is not in your Nomi account. Choose one from the list.',
   phoneInvalid: 'Enter the full number with its country code, starting with +.',
+  phoneUnproven: 'Confirm your phone first: get a code on this page and text it from your paired phone.',
 } as const;
+
+/** How many live confirmation codes one binding keeps in memory: one per session that asked. */
+const CONFIRM_CODES_PER_BINDING = 8;
 
 /** Why Chert gave no trial line, as sentences the person can act on alone. */
 export const TRIAL_SAY = {
@@ -178,6 +183,12 @@ export interface SetupView {
   calls: CallsState;
   loginExpiresAt: Date | null;
   limits: Limits | null;
+  /**
+   * True on the status of a paired binding reached by signing in again, until this session proves the paired phone
+   * with a code texted from it. `pairing` then describes that code. A limited session sees the status and may
+   * disconnect, sign in again or check calls, but changes no key, Nomi or phone.
+   */
+  limited: boolean;
 }
 
 export type SignInPoll =
@@ -273,6 +284,14 @@ export class SetupService {
   private readonly notices = new Bounded<string>(CACHE_LIMIT);
   private readonly lastPoll = new Bounded<number>(CACHE_LIMIT);
   private readonly lastTrialPoll = new Bounded<number>(CACHE_LIMIT);
+  private readonly lastConfirmPoll = new Bounded<number>(CACHE_LIMIT);
+  /**
+   * Live confirmation codes by binding, as digests, so the message loop can turn a text down without a database read.
+   * The store stays the authority; a restart forgets them until the waiting page asks again (see `view`).
+   */
+  private readonly armed = new Bounded<Map<string, { sessionId: string; expiresAt: number }>>(CACHE_LIMIT);
+  /** Texts that proved a phone, so the loop seeing them again still keeps them from Nomi. */
+  private readonly confirmedTexts = new Bounded<true>(CACHE_LIMIT);
   private readonly nomiCache = new Bounded<{ at: number; nomis: Nomi[] }>(CACHE_LIMIT);
   private readonly avatarCache = new Bounded<{ at: number; avatar: { contentType: string; bytes: Buffer } | undefined }>(CACHE_LIMIT);
   private readonly allowanceCache = new Bounded<{ at: number; allowance: Allowance | undefined }>(CACHE_LIMIT);
@@ -324,6 +343,16 @@ export class SetupService {
     this.notices.delete(sessionId);
     this.lastPoll.delete(sessionId);
     this.lastTrialPoll.delete(sessionId);
+    this.lastConfirmPoll.delete(sessionId);
+  }
+
+  /**
+   * A session of a paired binding that has not proved the paired phone may not change it. A sign-in alone does not
+   * prove it: an owner can be talked into approving a sign-in started by someone else.
+   */
+  private requireProof(session: SetupSession, binding: Binding): void {
+    if (binding.state === 'setup' || session.phoneVerifiedAt) return;
+    throw new SetupError('phone_unproven', SAY.phoneUnproven, 403);
   }
 
   // Step 1: sign in with Chert.
@@ -702,12 +731,17 @@ export class SetupService {
 
   // Steps 2 to 5.
 
-  /** Step 2, or a fix later: the project API key that reads and sends texts. */
+  /**
+   * Step 2, or a fix later: the project API key that reads and sends texts. A session that has not proved the phone may
+   * replace only a key Chert stopped accepting: without a working key no text can prove the phone, and a new key must
+   * read this same project, so it moves nothing to anyone else.
+   */
   async setChertApiKey(session: SetupSession, raw: string): Promise<void> {
     const key = raw.trim();
     if (!CHERT_API_KEY.test(key)) throw new SetupError('chert_key_format', SAY.chertKeyFormat);
     await this.locks.run(`binding:${session.bindingId}`, async () => {
       const binding = await this.bindingFor(session, ['setup', 'ready', 'needs_attention']);
+      if (!(binding.state === 'needs_attention' && binding.reason === 'chert_key_invalid')) this.requireProof(session, binding);
       if (!binding.chertProjectId || (binding.state === 'setup' && (!binding.chertLineId || !(await this.has(binding.id, 'chert_login'))))) {
         throw new SetupError('wrong_step', SAY.wrongStep, 409);
       }
@@ -734,6 +768,7 @@ export class SetupService {
     }
     await this.locks.run(`binding:${session.bindingId}`, async () => {
       const binding = await this.bindingFor(session, ['setup', 'ready', 'needs_attention']);
+      this.requireProof(session, binding);
       if (binding.state === 'setup' && !(await this.has(binding.id, 'chert_api_key'))) throw new SetupError('wrong_step', SAY.wrongStep, 409);
       let nomis: Nomi[];
       try {
@@ -761,8 +796,10 @@ export class SetupService {
     });
   }
 
-  /** The Nomis of the saved key, for the picker. Cached for a minute. */
+  /** The Nomis of the saved key, for the picker. Cached for a minute. Not for a session that has not proved the phone. */
   async nomis(session: SetupSession): Promise<Array<{ id: string; name: string }>> {
+    const binding = await this.deps.store.getBinding(session.bindingId);
+    if (binding) this.requireProof(session, binding);
     return (await this.nomiList(session.bindingId, false)).map(n => ({ id: n.uuid, name: n.name }));
   }
 
@@ -780,9 +817,16 @@ export class SetupService {
     }
   }
 
-  /** A Nomi's avatar through the saved key, only for a Nomi of this account. Cached for ten minutes. */
+  /**
+   * A Nomi's avatar through the saved key, only for a Nomi of this account. Cached for ten minutes. A session that has
+   * not proved the phone of a paired binding sees only the chosen Nomi's.
+   */
   async avatar(session: SetupSession, nomiId: string): Promise<{ contentType: string; bytes: Buffer } | undefined> {
     if (!UUID.test(nomiId)) return undefined;
+    if (!session.phoneVerifiedAt) {
+      const binding = await this.deps.store.getBinding(session.bindingId);
+      if (binding && binding.state !== 'setup' && binding.nomiId?.toLowerCase() !== nomiId.toLowerCase()) return undefined;
+    }
     const cacheKey = `${session.bindingId}:${nomiId.toLowerCase()}`;
     const cached = this.avatarCache.get(cacheKey);
     if (cached && this.now() - cached.at < AVATAR_TTL_MS) return cached.avatar;
@@ -815,6 +859,7 @@ export class SetupService {
     await this.locks.run(`binding:${session.bindingId}`, async () => {
       const binding = await this.bindingFor(session, ['setup', 'ready', 'needs_attention']);
       if (binding.state === 'ready') throw new SetupError('wrong_step', SAY.wrongStep, 409);
+      this.requireProof(session, binding);
       const nomi = (await this.nomiList(binding.id, true)).find(n => n.uuid.toLowerCase() === nomiId.toLowerCase());
       if (!nomi) throw new SetupError('nomi_not_in_account', SAY.nomiNotInAccount);
       await this.deps.store.updateBinding(binding.id, { nomiId: nomi.uuid, nomiName: nomi.name });
@@ -890,7 +935,9 @@ export class SetupService {
         log.info('setup_pair_refused', { binding_id: bindingId, message_id: message.id, reason: 'expired' });
         return false;
       }
-      await store.updateSetupSession(session.id, { pairingDigest: null, pairingExpiresAt: null, expiresAt: new Date(this.now() + STATUS_SESSION_MS) });
+      await store.updateSetupSession(session.id, {
+        pairingDigest: null, pairingExpiresAt: null, phoneVerifiedAt: new Date(this.now()), expiresAt: new Date(this.now() + STATUS_SESSION_MS),
+      });
       const ready = await this.finalize(binding, message.createdAt);
       await this.confirmPairing(ready, message.id);
       log.info('setup_paired', { binding_id: bindingId, message_id: message.id, reason: ready.reason });
@@ -990,6 +1037,105 @@ export class SetupService {
     }
   }
 
+  // Proving the paired phone again.
+
+  /**
+   * A code for a session that reached a paired binding by signing in again: texted from the paired phone, it proves
+   * the person holds that phone, and only then may the session change the binding. Same format and life as a pairing
+   * code; a new one replaces the session's previous one.
+   */
+  async newConfirmCode(session: SetupSession): Promise<PairingCode> {
+    return this.locks.run(`binding:${session.bindingId}`, async () => {
+      const binding = await this.bindingFor(session, ['ready', 'needs_attention']);
+      const current = await this.deps.store.getSetupSession(session.id);
+      if (!current || current.phoneVerifiedAt || !binding.ownerLast4 || !(await this.has(binding.id, 'owner_phone'))) {
+        throw new SetupError('wrong_step', SAY.wrongStep, 409);
+      }
+      const code = await this.issueCode(current, binding);
+      this.arm(binding.id, current.id, this.deps.sealer.digest(code.code, 'pairing'), code.expiresAt.getTime());
+      return code;
+    });
+  }
+
+  private arm(bindingId: string, sessionId: string, digest: string, expiresAt: number): void {
+    const now = this.now();
+    const codes = new Map([...(this.armed.get(bindingId) ?? [])].filter(([, c]) => c.expiresAt > now && c.sessionId !== sessionId));
+    codes.set(digest, { sessionId, expiresAt });
+    while (codes.size > CONFIRM_CODES_PER_BINDING) codes.delete(codes.keys().next().value!);
+    this.armed.set(bindingId, codes);
+  }
+
+  /**
+   * Called by the message loop with each inbound text of a ready binding before it is journaled, and by `pollConfirm`.
+   * True when the text carries a live confirmation code of a session of this binding and came from the paired phone:
+   * that session is then proven, and the text is not for Nomi. A text that proved a phone stays true when seen again.
+   */
+  async tryConfirm(bindingId: string, message: PairingMessage): Promise<boolean> {
+    const seen = `${bindingId}:${message.id}`;
+    if (this.confirmedTexts.has(seen)) return true;
+    const codes = this.armed.get(bindingId);
+    if (!codes?.size || !message.text) return false;
+    const now = this.now();
+    const digest = pairingCandidates(message.text)
+      .map(candidate => this.deps.sealer.digest(candidate, 'pairing'))
+      .find(d => (codes.get(d)?.expiresAt ?? 0) > now);
+    if (!digest) return false;
+    return this.locks.run(`binding:${bindingId}`, async () => {
+      if (this.confirmedTexts.has(seen)) return true;
+      const { store, log } = this.deps;
+      const binding = await store.getBinding(bindingId);
+      if (!binding || (binding.state !== 'ready' && binding.state !== 'needs_attention') || !binding.ownerLast4) return false;
+      if (!message.maskedRecipient || last4(message.maskedRecipient) !== binding.ownerLast4) {
+        log.warn('setup_confirm_refused', { binding_id: bindingId, message_id: message.id, reason: 'sender' });
+        return false;
+      }
+      const session = await store.findSetupSessionByPairing(digest);
+      if (!session || session.bindingId !== bindingId || !session.pairingExpiresAt || session.pairingExpiresAt.getTime() <= this.now()) {
+        codes.delete(digest);
+        log.info('setup_confirm_refused', { binding_id: bindingId, message_id: message.id, reason: 'expired' });
+        return false;
+      }
+      await store.updateSetupSession(session.id, { pairingDigest: null, pairingExpiresAt: null, phoneVerifiedAt: new Date(this.now()) });
+      codes.delete(digest);
+      this.confirmedTexts.set(seen, true);
+      log.info('setup_phone_confirmed', { binding_id: bindingId, session_id: session.id, message_id: message.id });
+      return true;
+    });
+  }
+
+  /**
+   * A binding that needs attention has no message loop, so while its page waits for a confirmation text it reads
+   * Chert's list itself, at most every `TRIAL_POLL_MS`. A ready binding's loop does this instead.
+   */
+  async pollConfirm(current: SetupSession): Promise<void> {
+    const expiresAt = current.pairingExpiresAt?.getTime() ?? 0;
+    if (current.phoneVerifiedAt || !current.pairingDigest || expiresAt <= this.now()) return;
+    const { store, control, log } = this.deps;
+    const binding = await store.getBinding(current.bindingId);
+    if (!binding || binding.state !== 'needs_attention' || !binding.chertProjectId || !binding.ownerLast4) return;
+    const now = this.now();
+    const last = this.lastConfirmPoll.get(current.id);
+    if (last !== undefined && now - last < TRIAL_POLL_MS) return;
+    this.lastConfirmPoll.set(current.id, now);
+    this.arm(binding.id, current.id, current.pairingDigest, expiresAt);
+    const apiKey = await this.secret(binding.id, 'chert_api_key');
+    if (!apiKey) return;
+    let items: SharedMessage[];
+    try {
+      items = await control.listSharedMessages(apiKey, binding.chertProjectId);
+    } catch (error) {
+      log.warn('setup_confirm_poll_failed', { session_id: current.id, binding_id: binding.id, kind: error instanceof ChertError ? error.kind : 'error' });
+      return;
+    }
+    for (const m of items) {
+      if (m.direction !== 'inbound' || !m.text || !m.masked_recipient) continue;
+      if (binding.chertLineId && m.line_id && m.line_id !== binding.chertLineId) continue;
+      const at = new Date(m.created_at);
+      if (Number.isNaN(at.getTime())) continue;
+      if (await this.tryConfirm(binding.id, { id: m.id, text: m.text, maskedRecipient: m.masked_recipient, createdAt: at })) return;
+    }
+  }
+
   // Status, fixes and disconnect.
 
   /** Tries again to hold the line for calls (after `line_taken`, `line_unavailable` or a new sign-in). */
@@ -1045,6 +1191,7 @@ export class SetupService {
     const view: SetupView = {
       step: 'start', notice: null, voice: this.voice, signIn: null, trial: null, lineNumber: null, ownerLast4: null, nomi: null,
       pairing: { active: false, expiresAt: null }, state: null, reason: null, calls: this.voice ? 'unavailable' : 'off', loginExpiresAt: null, limits: null,
+      limited: false,
     };
     if (!session) return view;
     const binding = await this.deps.store.getBinding(session.bindingId);
@@ -1070,6 +1217,13 @@ export class SetupService {
     }
     if (binding.state === 'ready' || binding.state === 'needs_attention') {
       view.step = 'status';
+      if (!session.phoneVerifiedAt) {
+        view.limited = true;
+        const expiresAt = session.pairingDigest ? session.pairingExpiresAt : null;
+        view.pairing = { active: Boolean(expiresAt && expiresAt.getTime() > this.now()), expiresAt };
+        // The waiting page asks often, so a code issued before a restart is known again within seconds.
+        if (view.pairing.active) this.arm(binding.id, session.id, session.pairingDigest!, expiresAt!.getTime());
+      }
     } else if (!binding.chertProjectId || !(await this.has(binding.id, 'chert_login'))) {
       view.step = 'start';
     } else if (!binding.chertLineId) {

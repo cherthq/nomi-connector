@@ -157,7 +157,7 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
     const view = await setup.view(session);
     let nomis: Array<{ id: string; name: string }> | undefined;
     let nomisError: string | null = null;
-    if (session && (view.step === 'choose' || (view.step === 'status' && view.reason === 'nomi_missing'))) {
+    if (session && (view.step === 'choose' || (view.step === 'status' && view.reason === 'nomi_missing' && !view.limited))) {
       try {
         nomis = await setup.nomis(session);
       } catch (error) {
@@ -173,7 +173,7 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
 
   /**
    * The page polls this while it waits: for Chert's approval of the sign-in, for the phone verification of a trial line,
-   * or for the pairing text.
+   * for the pairing text, or for the text that confirms the paired phone. `limited` is present while it is not confirmed.
    */
   app.get('/setup/status.json', async c => {
     let session = await sessionFrom(c);
@@ -188,10 +188,14 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
       // The poll may have ended the request or stored the line: answer from the session as it is now.
       session = await setup.openSession(session.id);
       if (!session) return c.json({ step: 'start' });
+    } else if (session.pairingDigest && !session.phoneVerifiedAt) {
+      await setup.pollConfirm(session);
+      session = await setup.openSession(session.id);
+      if (!session) return c.json({ step: 'start' });
     }
     writeCookie(c, session);
     const view = await setup.view(session, { limits: false });
-    return c.json({ step: view.step, state: view.state, reason: view.reason, calls: view.calls });
+    return c.json({ step: view.step, state: view.state, reason: view.reason, calls: view.calls, ...(view.limited ? { limited: true } : {}) });
   });
 
   /**
@@ -242,6 +246,7 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
   step('/setup/nomi', async (session, form) => { await setup.chooseNomi(session, form.nomiId ?? ''); });
   step('/setup/phone', async (session, form) => pairingAnswer(await setup.setPhone(session, form.phone ?? '')));
   step('/setup/pair-code', async session => pairingAnswer(await setup.newPairingCode(session)));
+  step('/setup/confirm-code', async session => pairingAnswer(await setup.newConfirmCode(session)));
   step('/setup/recheck', async session => { await setup.recheckCalls(session); });
   step('/disconnect', async session => { await setup.disconnect(session.bindingId); });
 

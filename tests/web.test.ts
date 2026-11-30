@@ -6,7 +6,7 @@ import { START_LIMITED } from '../src/web/app.js';
 import { StartLimiter } from '../src/web/limit.js';
 import { renderNotFound, renderPage } from '../src/web/pages.js';
 import {
-  CHERT_ORIGIN, CREDENTIAL_PATTERN, harness, type Harness, LINE_NUMBER, NOMI_A, NOMI_KEY, OWNER_PHONE, PROJECT, ready, TOKENS,
+  CHERT_ORIGIN, CREDENTIAL_PATTERN, harness, type Harness, LINE, LINE_NUMBER, NOMI_A, NOMI_KEY, OWNER_PHONE, PROJECT, ready, TOKENS,
 } from './helpers/setup-fakes.js';
 
 const OWNER_MASK = '•••0100';
@@ -67,6 +67,14 @@ function expectNoSecrets(texts: string[], extra: string[] = []): void {
       expect(text).not.toContain(secret);
     }
   }
+}
+
+/** Proves the paired phone for the browser's session: a code from the page, texted from the owner phone. */
+async function confirmOverHttp(h: Harness, b: Browser, bindingId: string): Promise<string> {
+  const answer = (await b.post('/setup/confirm-code')).json;
+  expect(answer).toMatchObject({ ok: true, last4: '0100', minutes: 15 });
+  expect(await h.setup.tryConfirm(bindingId, { id: `confirm-${answer.code}`, text: answer.code, maskedRecipient: OWNER_MASK, createdAt: h.now() })).toBe(true);
+  return answer.code;
 }
 
 async function signInOverHttp(h: Harness, b: Browser, next = 'chert_key'): Promise<void> {
@@ -180,6 +188,7 @@ describe('setup over HTTP', () => {
     const session = await ready(h);
     const b = new Browser(h);
     await signInOverHttp(h, b, 'status');
+    await confirmOverHttp(h, b, session.bindingId);
     const cases: Array<[Parameters<typeof h.store.updateBinding>[1], string[]]> = [
       [{ state: 'needs_attention', reason: 'nomi_key_invalid' }, ['Reconnect Nomi', 'data-post="/setup/nomi-key"']],
       [{ state: 'needs_attention', reason: 'chert_key_invalid' }, ['Add a new Chert API key', 'data-post="/setup/chert-key"']],
@@ -196,6 +205,73 @@ describe('setup over HTTP', () => {
       if (patch.reason === 'line_taken' || patch.reason === 'line_unavailable') expect(page.text).not.toContain('facetime-audio:');
     }
     expectNoSecrets(b.seen);
+  });
+});
+
+describe('signing in again to a paired binding over HTTP', () => {
+  it('shows the status with a code to text, and no key or Nomi change, until the phone is confirmed', async () => {
+    const h = harness({ voice: true });
+    const session = await ready(h);
+    const b = new Browser(h);
+    await signInOverHttp(h, b, 'status');
+    let page = await b.get('/');
+    expect(page.text).toContain('data-step="status"');
+    expect(page.text).toContain('data-limited="1"');
+    expect(page.text).toContain('Confirm it is you');
+    expect(page.text).toContain('data-post="/setup/confirm-code"');
+    expect(page.text).toContain('data-post="/disconnect"');
+    expect(page.text).toContain('Sign in with Chert again');
+    expect(page.text).toContain(`href="sms:${LINE_NUMBER}"`);
+    expect(page.text).not.toContain('data-post="/setup/nomi-key"');
+    expect(page.text).not.toContain('data-post="/setup/chert-key"');
+    expect(page.text).toContain('data-poll="0"');
+    expect(JSON.parse((await b.get('/setup/status.json')).text)).toEqual({ step: 'status', state: 'ready', reason: null, calls: 'on', limited: true });
+
+    const refused = await b.post('/setup/nomi-key', { key: NOMI_KEY });
+    expect(refused.res.status).toBe(403);
+    expect(refused.json).toEqual({ ok: false, error: SAY.phoneUnproven });
+    expect((await b.post('/setup/chert-key', { key: TOKENS.apiKey })).res.status).toBe(403);
+
+    // A Nomi that went missing: the reason shows, the picker does not, and the Nomi account is not asked.
+    await h.store.updateBinding(session.bindingId, { state: 'needs_attention', reason: 'nomi_missing' });
+    const asked = h.nomi.calls.length;
+    page = await b.get('/');
+    expect(page.text).toContain('Choose your Nomi again');
+    expect(page.text).toContain('Confirm your phone below first');
+    expect(page.text).not.toContain('name="nomiId"');
+    expect(h.nomi.calls.length).toBe(asked);
+
+    const code = (await b.post('/setup/confirm-code')).json;
+    expect(code).toMatchObject({ ok: true, last4: '0100', minutes: 15 });
+    page = await b.get('/');
+    expect(page.text).toContain('data-poll="3000"');
+    expect(page.text).toContain('Get a new code');
+    expect(page.text).toContain('id="pair-live" data-step="status"');
+    expect(page.text).not.toContain(code.code);
+
+    // Texts wait while the binding needs attention, so the page's own poll reads the confirmation.
+    h.chert.messages = [{ id: 'conf-1', line_id: LINE, direction: 'inbound', masked_recipient: OWNER_MASK,
+      text: code.code, created_at: h.now().toISOString() }];
+    expect(JSON.parse((await b.get('/setup/status.json')).text)).toEqual({ step: 'status', state: 'needs_attention', reason: 'nomi_missing', calls: 'unavailable' });
+    page = await b.get('/');
+    expect(page.text).not.toContain('data-limited');
+    expect(page.text).not.toContain('Confirm it is you');
+    expect(page.text).toContain('name="nomiId"');
+    expect(page.text).toContain('data-post="/setup/nomi-key"');
+    expect((await b.post('/setup/nomi', { nomiId: NOMI_A })).json).toEqual({ ok: true });
+
+    expectNoSecrets(b.seen);
+    expectNoSecrets(h.logs, [code.code]);
+  });
+
+  it('lets a session that has not confirmed the phone disconnect', async () => {
+    const h = harness();
+    const session = await ready(h);
+    const b = new Browser(h);
+    await signInOverHttp(h, b, 'status');
+    expect((await b.post('/disconnect')).json).toEqual({ ok: true });
+    expect((await h.store.getBinding(session.bindingId))!.state).toBe('disconnected');
+    expect((await b.get('/')).text).toContain('data-step="disconnected"');
   });
 });
 
@@ -504,7 +580,8 @@ describe('page markup', () => {
   const NOMIS = [{ id: NOMI_A, name: 'Ava' }, { id: 'nomi-b', name: 'Juniper' }];
   const view = (patch: Partial<SetupView>): SetupView => ({
     step: 'start', notice: null, voice: true, signIn: null, trial: null, lineNumber: LINE_NUMBER, ownerLast4: '0100', nomi: null,
-    pairing: { active: false, expiresAt: null }, state: 'setup', reason: null, calls: 'unavailable', loginExpiresAt: null, limits: null, ...patch,
+    pairing: { active: false, expiresAt: null }, state: 'setup', reason: null, calls: 'unavailable', loginExpiresAt: null, limits: null, limited: false,
+    ...patch,
   });
   const REASONS: AttentionReason[] = ['nomi_key_invalid', 'nomi_missing', 'chert_login_expired', 'chert_key_invalid', 'line_unavailable', 'line_taken'];
 
@@ -525,6 +602,9 @@ describe('page markup', () => {
       ['pair', view({ voice, step: 'pair', pairing: { active: true, expiresAt: new Date(NOW.getTime() + 600_000) } })],
       ['status', status({})],
       ...REASONS.map((reason): [string, SetupView] => [`status ${reason}`, status({ reason, state: reason.startsWith('line_') ? 'ready' : 'needs_attention', calls: 'unavailable' })]),
+      ['status limited', status({ limited: true })],
+      ['status limited with a code', status({ limited: true, pairing: { active: true, expiresAt: new Date(NOW.getTime() + 600_000) } })],
+      ...REASONS.map((reason): [string, SetupView] => [`status limited ${reason}`, status({ limited: true, reason, state: reason.startsWith('line_') ? 'ready' : 'needs_attention', calls: 'unavailable' })]),
       ['disconnected', view({ voice, step: 'disconnected', state: 'disconnected' })],
     ];
     return [
