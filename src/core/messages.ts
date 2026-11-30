@@ -35,9 +35,27 @@ export interface MessageLoopDeps {
   /** Tells the supervisor a binding changed state. */
   bindingChanged(bindingId: string): void;
   now?: () => number;
+  /** A number in [0, 1) for spreading reads over time; tests pass a fixed one. */
+  random?: () => number;
   /** The connector's own address, for notices that ask the person to reconnect. */
   publicOrigin: string;
 }
+
+/**
+ * How often a loop reads Chert's list. A conversation in progress is read fast, so a reply follows a text closely;
+ * a binding that stays quiet is read less often, so idle bindings cost Chert and the connector little. A setup waiting
+ * for its pairing text stays fast. No tier is ever slower than the configured interval would be, or faster than fast.
+ */
+export const POLL_FAST_MS = 1_000;
+/** Fast for this long after the last text in or out. */
+export const POLL_FAST_FOR_MS = 2 * 60_000;
+export const POLL_QUIET_MS = 5_000;
+/** Quiet tier after this long without a text in or out. */
+export const POLL_QUIET_AFTER_MS = 5 * 60_000;
+export const POLL_IDLE_MS = 10_000;
+/** Idle tier after this long without a text in or out. */
+export const POLL_IDLE_AFTER_MS = 60 * 60_000;
+const DEFAULT_POLL_MS = 2_000;
 
 /** Texts older than this when their turn comes are not passed to Nomi: the conversation has moved on. */
 export const MAX_QUEUE_AGE_MS = 30 * 60_000;
@@ -106,7 +124,12 @@ export class MessageLoop {
   private polling = false;
   private draining = false;
   private wake: ReturnType<typeof setTimeout> | undefined;
+  private pollTimer: ReturnType<typeof setTimeout> | undefined;
+  private started = false;
   private stopped = false;
+  private normalMs = DEFAULT_POLL_MS;
+  /** When a text last came in or went out; the cadence follows it. A new loop starts at the normal cadence. */
+  private lastActivity: number;
   /** Ids already offered to pairing while the binding is in setup; setup texts are not journaled. */
   private readonly seenInSetup = new Set<string>();
   /** Chert's delivery state of each outbound text in the last list read, so the journal is read only on a change. */
@@ -115,34 +138,90 @@ export class MessageLoop {
 
   constructor(private readonly deps: MessageLoopDeps, private binding: Binding) {
     this.unsubscribe = deps.companions.get(binding.id).onCallEnded(() => void this.drain());
+    this.lastActivity = this.now() - POLL_FAST_FOR_MS;
   }
 
   private now(): number {
     return this.deps.now ? this.deps.now() : Date.now();
   }
 
+  private random(): number {
+    return this.deps.random ? this.deps.random() : Math.random();
+  }
+
+  /**
+   * Starts reading Chert's list on the loop's own timer, at the cadence pollDelayMs gives around `normalMs` (the
+   * configured interval). The first read waits a random part of one interval, so loops started together after a
+   * restart do not all read at once.
+   */
+  start(normalMs: number): void {
+    if (this.started || this.stopped) return;
+    this.started = true;
+    this.normalMs = normalMs;
+    this.schedule(Math.floor(this.random() * this.pollDelayMs()));
+  }
+
   stop(): void {
     this.stopped = true;
     clearTimeout(this.wake);
+    clearTimeout(this.pollTimer);
     this.unsubscribe();
+  }
+
+  /** How long the loop waits before its next read of Chert's list. */
+  pollDelayMs(): number {
+    const fast = Math.min(POLL_FAST_MS, this.normalMs);
+    if (this.binding.state === 'setup') return fast;
+    const quiet = this.now() - this.lastActivity;
+    if (quiet < POLL_FAST_FOR_MS) return fast;
+    if (quiet < POLL_QUIET_AFTER_MS) return this.normalMs;
+    if (quiet < POLL_IDLE_AFTER_MS) return Math.max(this.normalMs, POLL_QUIET_MS);
+    return Math.max(this.normalMs, POLL_IDLE_MS);
+  }
+
+  /** A text came in or went out: read fast for a while. */
+  private touch(): void {
+    this.lastActivity = this.now();
+  }
+
+  private schedule(ms: number): void {
+    clearTimeout(this.pollTimer);
+    if (this.stopped) return;
+    this.pollTimer = setTimeout(() => void this.tick(), ms);
+    this.pollTimer.unref?.();
+  }
+
+  /** One timed read. Answering runs on its own, so a slow Nomi reply does not hold up the next read. */
+  private async tick(): Promise<void> {
+    try {
+      if (await this.read()) this.drain().catch(error => this.deps.log.error('poll_failed', { binding_id: this.binding.id, error }));
+    } catch (error) {
+      this.deps.log.error('poll_failed', { binding_id: this.binding.id, error });
+    }
+    this.schedule(this.pollDelayMs());
   }
 
   /** Reads Chert's message list once, journals new owner texts, then answers what is due. */
   async pollOnce(): Promise<void> {
-    if (this.polling || this.stopped) return;
+    if (await this.read()) await this.drain();
+  }
+
+  /** Reads the list once and journals new owner texts. True when the binding is ready and the list was read. */
+  private async read(): Promise<boolean> {
+    if (this.polling || this.stopped) return false;
     this.polling = true;
     try {
       const binding = await this.deps.store.getBinding(this.binding.id);
-      if (!binding || !['setup', 'ready'].includes(binding.state)) return;
+      if (!binding || !['setup', 'ready'].includes(binding.state)) return false;
       this.binding = binding;
       const apiKey = await this.deps.secrets.get(binding.id, 'chert_api_key');
-      if (!apiKey || !binding.chertProjectId || !binding.ownerLast4) return;
+      if (!apiKey || !binding.chertProjectId || !binding.ownerLast4) return false;
       let items: SharedMessage[];
       try {
         items = await this.deps.control.listSharedMessages(apiKey, binding.chertProjectId);
       } catch (error) {
         await this.onChertFailure(error, 'poll');
-        return;
+        return false;
       }
       const fresh = items
         .filter(m => m.direction === 'inbound')
@@ -156,11 +235,12 @@ export class MessageLoop {
           if (this.seenInSetup.has(m.id)) continue;
           this.seenInSetup.add(m.id);
           if (await this.deps.tryPair(binding.id, { id: m.id, text: m.text ?? null, maskedRecipient: m.masked_recipient ?? null, createdAt: m.at })) {
+            this.touch(); // the first real text usually follows the pairing closely
             this.deps.bindingChanged(binding.id);
-            return;
+            return false;
           }
         }
-        return;
+        return false;
       }
       const since = binding.messagesSince?.getTime() ?? Number.POSITIVE_INFINITY;
       let added = 0;
@@ -174,12 +254,15 @@ export class MessageLoop {
         });
         if (inserted) added += 1;
       }
-      if (added) this.deps.log.info('texts_received', { binding_id: binding.id, count: added });
+      if (added) {
+        this.touch();
+        this.deps.log.info('texts_received', { binding_id: binding.id, count: added });
+      }
       await this.readBackStates(binding, items);
+      return true;
     } finally {
       this.polling = false;
     }
-    await this.drain();
   }
 
   /**
@@ -345,6 +428,7 @@ export class MessageLoop {
       }
       await store.transitionInbound(binding.id, message.chertMessageId, ['reply_pending'],
         { state: 'replied', replySealed: null, replyChertId: sent!.id, replyChertState: sent!.state, notBefore: null });
+      this.touch();
       log.info('reply_sent', { ...ids, state: sent!.state, parts: parts.length });
       return true;
     } catch (error) {
@@ -389,6 +473,7 @@ export class MessageLoop {
     try {
       await control.sendSharedMessage(apiKey, binding.chertProjectId,
         { lineId: binding.chertLineId, recipient: phone, text: `Chert: ${sentence}` }, `nomi-notice-${binding.id}-${messageId}`);
+      this.touch();
     } catch (error) {
       log.warn('notice_failed', { binding_id: binding.id, message_id: messageId, kind, error_kind: error instanceof ChertError ? error.kind : 'error' });
       if (!(error instanceof ChertError && error.ambiguous)) await store.releaseNotice(binding.id, kind, at);

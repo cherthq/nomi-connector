@@ -1,8 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { randomBytes } from 'node:crypto';
 import { CHERT_MAX_TEXT, ChertError, type ChertControl, type SharedMessage } from '../src/chert/control.js';
 import { Companions } from '../src/core/companion.js';
-import { MessageLoop, recoverInterrupted, splitReply, MAX_QUEUE_AGE_MS, MAX_REPLY_PARTS, type MessageLoopDeps } from '../src/core/messages.js';
+import { MessageLoop, recoverInterrupted, splitReply, MAX_QUEUE_AGE_MS, MAX_REPLY_PARTS, POLL_FAST_MS, type MessageLoopDeps } from '../src/core/messages.js';
 import { Secrets } from '../src/core/secrets.js';
 import { createLogger } from '../src/log.js';
 import { NomiError, type NomiClient } from '../src/nomi/client.js';
@@ -17,7 +17,12 @@ const T0 = Date.parse('2026-11-30T10:00:00Z');
 
 interface Sent { recipient: string; text: string; key: string }
 
-function harness(options: { chat?: (text: string) => Promise<string>; send?: (sent: Sent) => Promise<{ id: string; state: string }> } = {}) {
+function harness(options: {
+  chat?: (text: string) => Promise<string>;
+  send?: (sent: Sent) => Promise<{ id: string; state: string }>;
+  list?: () => Promise<SharedMessage[]>;
+  random?: () => number;
+} = {}) {
   const store = new MemoryStore();
   const sealer = new Sealer(new Map([[1, randomBytes(32)]]));
   const secrets = new Secrets(store, sealer);
@@ -29,8 +34,9 @@ function harness(options: { chat?: (text: string) => Promise<string>; send?: (se
   const asked: string[] = [];
   const changed: string[] = [];
   const paired: string[] = [];
+  let reads = 0;
   const control = {
-    async listSharedMessages() { return list; },
+    async listSharedMessages() { reads += 1; return options.list ? options.list() : list; },
     async sendSharedMessage(_key: string, _project: string, input: { lineId: string; recipient: string; text: string }, key: string) {
       const entry = { recipient: input.recipient, text: input.text, key };
       if (options.send) return options.send(entry).then(r => { sent.push(entry); return r; });
@@ -51,6 +57,7 @@ function harness(options: { chat?: (text: string) => Promise<string>; send?: (se
     tryPair: async (_id, message) => { paired.push(message.text ?? ''); return message.text === 'PAIR42'; },
     bindingChanged: id => changed.push(id),
     now: () => now,
+    random: options.random ?? (() => 0.5),
     publicOrigin: 'https://nomi.example',
   };
   async function readyBinding(state: Binding['state'] = 'ready'): Promise<Binding> {
@@ -69,6 +76,7 @@ function harness(options: { chat?: (text: string) => Promise<string>; send?: (se
     store, secrets, companions, deps, logs, sent, asked, changed, paired, readyBinding, inbound,
     setList(items: SharedMessage[]) { list = items; },
     advance(ms: number) { now += ms; },
+    get reads() { return reads; },
   };
 }
 
@@ -270,6 +278,83 @@ describe('iMessage loop', () => {
     expect(all).not.toContain(PHONE);
     expect(all).not.toContain('secret words');
     expect(all).not.toContain('reply to');
+  });
+});
+
+describe('poll cadence', () => {
+  afterEach(() => { vi.useRealTimers(); });
+  const fakeTimers = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  it('polls fast after a text or a reply and slows down as the binding stays quiet', async () => {
+    fakeTimers();
+    const h = harness();
+    const binding = await h.readyBinding();
+    const loop = new MessageLoop(h.deps, binding);
+    loop.start(2_000);
+    expect(loop.pollDelayMs()).toBe(2_000);
+    h.setList([h.inbound('m1', 'hi', T0)]);
+    await loop.pollOnce();
+    expect(loop.pollDelayMs()).toBe(POLL_FAST_MS);
+    h.advance(2 * 60_000);
+    expect(loop.pollDelayMs()).toBe(2_000);
+    h.advance(3 * 60_000);
+    expect(loop.pollDelayMs()).toBe(5_000);
+    h.advance(55 * 60_000);
+    expect(loop.pollDelayMs()).toBe(10_000);
+    h.setList([h.inbound('m2', 'back again', T0 + 60 * 60_000)]);
+    await loop.pollOnce();
+    expect(loop.pollDelayMs()).toBe(POLL_FAST_MS);
+    loop.stop();
+  });
+
+  it('stays fast while a setup waits for its pairing text, and is never slower than the configured interval', async () => {
+    fakeTimers();
+    const h = harness();
+    const setup = new MessageLoop(h.deps, await h.readyBinding('setup'));
+    setup.start(2_000);
+    h.advance(3 * 60 * 60_000);
+    expect(setup.pollDelayMs()).toBe(POLL_FAST_MS);
+    setup.stop();
+    const ready = new MessageLoop(h.deps, await h.readyBinding());
+    ready.start(500);
+    expect(ready.pollDelayMs()).toBe(500);
+    await ready.pollOnce();
+    h.advance(3 * 60 * 60_000);
+    expect(ready.pollDelayMs()).toBe(10_000);
+    ready.stop();
+  });
+
+  it('reads on its own timer, spreads the first read, and keeps reading while Nomi answers', async () => {
+    fakeTimers();
+    let answer!: () => void;
+    const h = harness({ random: () => 0.25, chat: text => new Promise(resolve => { answer = () => resolve(`r:${text}`); }) });
+    const binding = await h.readyBinding();
+    const loop = new MessageLoop(h.deps, binding);
+    loop.start(2_000);
+    await vi.advanceTimersByTimeAsync(499);
+    expect(h.reads).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.reads).toBe(1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(h.reads).toBe(2);
+    h.setList([h.inbound('m1', 'first', T0)]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(h.reads).toBe(3);
+    expect(h.asked).toEqual(['first']);
+    h.setList([h.inbound('m2', 'second', T0 + 1), h.inbound('m1', 'first', T0)]);
+    await vi.advanceTimersByTimeAsync(POLL_FAST_MS);
+    expect(h.reads).toBe(4);
+    expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ state: 'nomi_pending' });
+    expect(await h.store.getInbound(binding.id, 'm2')).toMatchObject({ state: 'queued' });
+    answer();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.asked).toEqual(['first', 'second']);
+    answer();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.sent.map(s => s.text)).toEqual(['r:first', 'r:second']);
+    loop.stop();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.reads).toBe(4);
   });
 });
 
