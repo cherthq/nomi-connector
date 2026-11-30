@@ -8,6 +8,9 @@ import { z } from 'zod';
  * Every answer is `{ data, request_id }`; every refusal is `{ error: { code, message } }`.
  */
 
+/** The longest text Chert sends in one Shared message. A longer reply is split by the message loop before it gets here. */
+export const CHERT_MAX_TEXT = 4000;
+
 export type ChertErrorKind = 'unauthorized' | 'forbidden' | 'not_found' | 'conflict' | 'invalid' | 'rate_limited' | 'server' | 'network';
 
 export class ChertError extends Error {
@@ -254,7 +257,7 @@ export class ChertControl {
   async sendSharedMessage(apiKey: string, project: string, input: { lineId: string; recipient: string; text: string }, idempotencyKey: string): Promise<{ id: string; state: string }> {
     const data = z.object({ id: z.string().min(1), state: z.string() }).safeParse(await this.request('POST', '/api/v1/shared-messages', {
       token: apiKey, project, idempotencyKey,
-      body: { line_id: input.lineId, recipient: input.recipient, text: input.text.slice(0, 4000) },
+      body: { line_id: input.lineId, recipient: input.recipient, text: input.text.slice(0, CHERT_MAX_TEXT) },
     }));
     if (!data.success) throw new ChertError('invalid', 200, 'response_invalid');
     return data.data;

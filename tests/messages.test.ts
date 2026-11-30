@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { randomBytes } from 'node:crypto';
-import { ChertError, type ChertControl, type SharedMessage } from '../src/chert/control.js';
+import { CHERT_MAX_TEXT, ChertError, type ChertControl, type SharedMessage } from '../src/chert/control.js';
 import { Companions } from '../src/core/companion.js';
-import { MessageLoop, recoverInterrupted, MAX_QUEUE_AGE_MS, type MessageLoopDeps } from '../src/core/messages.js';
+import { MessageLoop, recoverInterrupted, splitReply, MAX_QUEUE_AGE_MS, MAX_REPLY_PARTS, type MessageLoopDeps } from '../src/core/messages.js';
 import { Secrets } from '../src/core/secrets.js';
 import { createLogger } from '../src/log.js';
 import { NomiError, type NomiClient } from '../src/nomi/client.js';
@@ -270,5 +270,89 @@ describe('iMessage loop', () => {
     expect(all).not.toContain(PHONE);
     expect(all).not.toContain('secret words');
     expect(all).not.toContain('reply to');
+  });
+});
+
+/** Sentences of ten tagged words, so a word cut in two would not match any word of the original. */
+function prose(sentences: number, tag: string): string {
+  return Array.from({ length: sentences }, (_, s) => `${Array.from({ length: 10 }, (_, w) => `${tag}${s}w${w}`).join(' ')}.`).join(' ');
+}
+
+describe('long replies', () => {
+  it('keeps a reply within Chert\'s limit as it is', () => {
+    expect(splitReply('short reply')).toEqual(['short reply']);
+    const exact = `${'a'.repeat(CHERT_MAX_TEXT - 1)}.`;
+    expect(splitReply(exact)).toEqual([exact]);
+  });
+
+  it('splits at paragraph breaks first, then at sentence ends', () => {
+    const paragraphs = [prose(40, 'a'), prose(40, 'b'), prose(40, 'c')];
+    expect(paragraphs.every(p => p.length > 2000 && p.length < CHERT_MAX_TEXT)).toBe(true);
+    expect(splitReply(paragraphs.join('\n\n'))).toEqual(paragraphs);
+
+    const flat = prose(130, 'd');
+    expect(flat.length).toBeGreaterThan(2 * CHERT_MAX_TEXT);
+    const parts = splitReply(flat);
+    expect(parts).toHaveLength(3);
+    for (const part of parts) {
+      expect(part.length).toBeLessThanOrEqual(CHERT_MAX_TEXT);
+      expect(part.endsWith('.')).toBe(true);
+    }
+    expect(parts.join(' ')).toBe(flat);
+  });
+
+  it('never cuts a word, and ends a reply too long for three texts at a word with a mark', () => {
+    const original = prose(300, 'e');
+    const words = new Set(original.split(' ').map(w => w.replace(/\.$/, '')));
+    const parts = splitReply(original);
+    expect(parts).toHaveLength(MAX_REPLY_PARTS);
+    for (const part of parts) {
+      expect(part.length).toBeLessThanOrEqual(CHERT_MAX_TEXT);
+      for (const word of part.replace(/…$/, '').split(' ')) expect(words.has(word.replace(/\.$/, ''))).toBe(true);
+    }
+    expect(parts[2]!.endsWith('…')).toBe(true);
+  });
+
+  it('cuts text without spaces at the limit but never inside a surrogate pair', () => {
+    const text = `${'x'.repeat(CHERT_MAX_TEXT - 1)}\u{1F600}${'y'.repeat(10)}`;
+    const parts = splitReply(text);
+    expect(parts).toEqual(['x'.repeat(CHERT_MAX_TEXT - 1), `\u{1F600}${'y'.repeat(10)}`]);
+  });
+
+  it('sends a long Nomi reply as up to three texts in order, with keys derived from the reply key', async () => {
+    const paragraphs = [prose(40, 'a'), prose(40, 'b'), prose(40, 'c')];
+    const h = harness({ chat: async () => paragraphs.join('\n\n') });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'tell me everything', T0)]);
+    await new MessageLoop(h.deps, binding).pollOnce();
+    const base = `nomi-reply-${binding.id}-m1`;
+    expect(h.sent).toEqual(paragraphs.map((text, i) => ({ recipient: PHONE, text, key: `${base}-${i + 1}` })));
+    expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ state: 'replied', replySealed: null, replyChertId: 'out-3' });
+  });
+
+  it('retries a lost part with the same keys, in order, and asks Nomi only once', async () => {
+    const paragraphs = [prose(40, 'a'), prose(40, 'b')];
+    const keys: string[] = [];
+    let failSecond = true;
+    const h = harness({
+      chat: async () => paragraphs.join('\n\n'),
+      send: async sent => {
+        keys.push(sent.key);
+        if (failSecond && sent.key.endsWith('-2')) { failSecond = false; throw new ChertError('network', undefined, undefined); }
+        return { id: `id${sent.key.slice(-2)}`, state: 'pending' };
+      },
+    });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'go on', T0)]);
+    const loop = new MessageLoop(h.deps, binding);
+    await loop.pollOnce();
+    expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ state: 'reply_pending', attempts: 1 });
+    h.advance(2_000);
+    await loop.drain();
+    loop.stop();
+    const base = `nomi-reply-${binding.id}-m1`;
+    expect(keys).toEqual([`${base}-1`, `${base}-2`, `${base}-1`, `${base}-2`]);
+    expect(h.asked).toHaveLength(1);
+    expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ state: 'replied', replyChertId: 'id-2' });
   });
 });

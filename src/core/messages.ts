@@ -1,4 +1,4 @@
-import { ChertError, last4, type ChertControl, type SharedMessage } from '../chert/control.js';
+import { CHERT_MAX_TEXT, ChertError, last4, type ChertControl, type SharedMessage } from '../chert/control.js';
 import type { Logger } from '../log.js';
 import { NomiError, type NomiClient } from '../nomi/client.js';
 import type { Binding, InboundMessage, Store } from '../store/types.js';
@@ -45,8 +45,52 @@ export const MAX_QUEUE_AGE_MS = 30 * 60_000;
 export const MAX_NOMI_ATTEMPTS = 12;
 /** Send retries with the same key before a reply's fate is reported unknown. */
 export const MAX_REPLY_ATTEMPTS = 6;
+/** A reply longer than one Chert text goes out as at most this many texts. */
+export const MAX_REPLY_PARTS = 3;
 
 const backoff = (attempt: number, base: number, cap: number) => Math.min(cap, base * 2 ** Math.max(0, attempt - 1));
+
+/** A sentence end, possibly closed by quotes or brackets, at the end of the text before a candidate cut. */
+const SENTENCE_END = /[.!?…]["'”’)\]]*$/;
+
+/**
+ * Splits a reply that is longer than one Chert text into at most `maxParts` texts. A part ends at the latest paragraph
+ * break in its second half, else at the latest sentence end there, else at the latest space, so no word is cut; only a
+ * run of text with no space at all is cut at the limit, and never inside a surrogate pair. A reply too long for every
+ * part ends its last part at a boundary with an ellipsis. A reply within the limit is returned as it is.
+ */
+export function splitReply(text: string, limit = CHERT_MAX_TEXT, maxParts = MAX_REPLY_PARTS): string[] {
+  if (text.length <= limit) return [text];
+  const parts: string[] = [];
+  let rest = text.trim();
+  while (rest.length > limit && parts.length < maxParts - 1) {
+    const cut = cutPoint(rest, limit);
+    parts.push(rest.slice(0, cut).trimEnd());
+    rest = rest.slice(cut).trimStart();
+  }
+  if (rest.length > limit) rest = `${rest.slice(0, cutPoint(rest, limit - 1)).trimEnd()}…`;
+  if (rest) parts.push(rest);
+  return parts;
+}
+
+/** The length of the next part: the text before a whitespace character at or below `limit`, chosen as splitReply says. */
+function cutPoint(text: string, limit: number): number {
+  const floor = Math.floor(limit / 2);
+  let sentence = 0;
+  let word = 0;
+  for (let p = Math.min(limit, text.length - 1); p > 0; p -= 1) {
+    if (p < floor && word) break;
+    const c = text[p]!;
+    if (!/\s/.test(c)) continue;
+    if (p >= floor && (c === '\n' || c === '\r')) return p;
+    if (!sentence && p >= floor && SENTENCE_END.test(text.slice(Math.max(0, p - 4), p))) sentence = p;
+    if (!word) word = p;
+  }
+  if (sentence) return sentence;
+  if (word) return word;
+  const code = text.charCodeAt(limit - 1);
+  return code >= 0xd800 && code <= 0xdbff ? limit - 1 : limit;
+}
 
 export class MessageLoop {
   private polling = false;
@@ -238,7 +282,11 @@ export class MessageLoop {
     }
   }
 
-  /** Sends a reply that Nomi gave, with the key derived from the inbound text. */
+  /**
+   * Sends a reply that Nomi gave, with the key derived from the inbound text. A reply longer than one Chert text goes as
+   * parts in order, each with that key plus its number; a retry sends every part again with the same keys, so Chert
+   * drops the parts it already has and nothing is sent twice. The journal keeps the last part's Chert id and state.
+   */
   private async deliver(binding: Binding, message: InboundMessage): Promise<boolean> {
     const { store, secrets, control, log } = this.deps;
     const ids = { binding_id: binding.id, message_id: message.chertMessageId };
@@ -249,12 +297,17 @@ export class MessageLoop {
       return false;
     }
     const reply = secrets.openBody(binding.id, message.chertMessageId, 'reply', message.replySealed);
+    const parts = splitReply(reply);
+    const key = `nomi-reply-${binding.id}-${message.chertMessageId}`;
     try {
-      const sent = await control.sendSharedMessage(apiKey, binding.chertProjectId,
-        { lineId: binding.chertLineId, recipient: phone, text: reply }, `nomi-reply-${binding.id}-${message.chertMessageId}`);
+      let sent: { id: string; state: string } | undefined;
+      for (const [index, text] of parts.entries()) {
+        sent = await control.sendSharedMessage(apiKey, binding.chertProjectId,
+          { lineId: binding.chertLineId, recipient: phone, text }, parts.length === 1 ? key : `${key}-${index + 1}`);
+      }
       await store.transitionInbound(binding.id, message.chertMessageId, ['reply_pending'],
-        { state: 'replied', replySealed: null, replyChertId: sent.id, replyChertState: sent.state, notBefore: null });
-      log.info('reply_sent', { ...ids, state: sent.state });
+        { state: 'replied', replySealed: null, replyChertId: sent!.id, replyChertState: sent!.state, notBefore: null });
+      log.info('reply_sent', { ...ids, state: sent!.state, parts: parts.length });
       return true;
     } catch (error) {
       if (!(error instanceof ChertError)) throw error;
