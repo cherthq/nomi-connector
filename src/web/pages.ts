@@ -88,7 +88,9 @@ a:hover{text-decoration-thickness:2px}
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 
 /* Frame: the art on the left, the step on the right */
-.frame{width:100%;max-width:1020px;min-height:min(calc(100svh - 32px),780px);display:grid;
+/* On a laptop or desktop the frame is exactly the window's height (within limits): the page never scrolls, the art and
+   the bar stay put, and only the step column scrolls when a step is longer than the frame. */
+.frame{width:100%;max-width:1020px;height:clamp(520px,calc(100svh - 32px),780px);display:grid;
 grid-template-columns:minmax(0,45fr) minmax(0,55fr);grid-template-rows:auto 1fr;grid-template-areas:"art bar" "art main";
 padding:8px;background:var(--surface);border:1px solid var(--line);border-radius:26px;box-shadow:var(--shadow);overflow:clip}
 
@@ -101,7 +103,7 @@ radial-gradient(64% 46% at 4% 70%,rgb(14 138 132 / 92%),transparent 72%),
 radial-gradient(70% 42% at 92% 78%,rgb(242 146 70 / 88%),transparent 70%),
 radial-gradient(60% 40% at 40% 50%,rgb(56 74 170 / 70%),transparent 75%),
 linear-gradient(168deg,#262068 0%,#223a7a 34%,#13606a 64%,#2b2350 100%)}
-.art-stage{position:sticky;bottom:0;display:flex;flex-direction:column;justify-content:flex-end;height:min(calc(100svh - 50px),762px);min-height:440px}
+.art-stage{position:relative;display:flex;flex-direction:column;justify-content:flex-end;height:100%;min-height:0}
 .glow{position:absolute;left:50%;top:12%;width:min(78%,370px,calc((100svh - 50px) * .48));height:auto;translate:-50% 0;z-index:0;overflow:visible;
 filter:blur(11px) drop-shadow(0 0 34px rgb(255 214 168 / 55%));opacity:.94;animation:drift 16s var(--ease) infinite alternate}
 @keyframes drift{from{transform:translate3d(-2.5%,1.5%,0) rotate(-1.5deg)}to{transform:translate3d(2.5%,-2%,0) rotate(1.5deg) scale(1.03)}}
@@ -126,7 +128,9 @@ background:transparent;color:var(--ink);cursor:pointer;transition:background-col
 .theme .sun{display:var(--show-sun)}
 
 /* Panel: the step */
-.panel{grid-area:main;display:flex;flex-direction:column;min-width:0;padding:clamp(18px,4vh,36px) clamp(28px,3.4vw,44px) clamp(14px,2.6vh,24px)}
+.panel{grid-area:main;display:flex;flex-direction:column;min-width:0;min-height:0;overflow-y:auto;overscroll-behavior:contain;
+scrollbar-width:thin;scrollbar-color:var(--line-strong) transparent;padding:clamp(18px,4vh,36px) clamp(28px,3.4vw,44px) clamp(14px,2.6vh,24px);
+-webkit-mask:linear-gradient(to bottom,transparent,#000 14px,#000 calc(100% - 14px),transparent);mask:linear-gradient(to bottom,transparent,#000 14px,#000 calc(100% - 14px),transparent)}
 .content{width:100%;max-width:440px}
 h1{font-size:clamp(25px,min(2.4vw,4vh),32px);line-height:1.1;font-weight:650;letter-spacing:-.03em;text-wrap:balance}
 h2{font-size:15px;line-height:1.3;font-weight:600;letter-spacing:-.01em}
@@ -287,7 +291,7 @@ font-weight:600;border-radius:10px}
 /* Phones and small windows: the art becomes a banner on top */
 @media (max-width:859px){
 body{display:block;padding:0;background:var(--surface)}
-.frame{min-height:100vh;min-height:100svh;grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto 1fr;grid-template-areas:"bar" "art" "main";
+.frame{height:auto;min-height:100vh;min-height:100svh;grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto 1fr;grid-template-areas:"bar" "art" "main";
 padding:0;border:0;border-radius:0;box-shadow:none}
 .bar{padding:10px 16px}
 .art{margin:0 16px;border-radius:20px}
@@ -297,7 +301,7 @@ padding:0;border:0;border-radius:0;box-shadow:none}
 .art-title{font-size:22px}
 .art-accent{font-size:21px}
 .art-note{margin-top:8px;font-size:13px}
-.panel{padding:26px 16px 24px}
+.panel{padding:26px 16px 24px;overflow:visible;-webkit-mask:none;mask:none}
 h1{font-size:26px}
 .lead{font-size:15.5px}
 .actions .btn{flex:1 1 auto}
