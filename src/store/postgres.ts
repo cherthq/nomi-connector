@@ -95,6 +95,11 @@ const MIGRATIONS: { version: number; sql: string }[] = [
       );
     `,
   },
+  {
+    version: 4,
+    // Delivery states in Chert's message list are matched to the journal by the reply's Chert id.
+    sql: 'create index if not exists inbound_by_reply on inbound_messages (binding_id, reply_chert_id) where reply_chert_id is not null',
+  },
 ];
 
 const BINDING_COLUMNS: Record<keyof BindingPatch, string> = {
@@ -277,6 +282,12 @@ export class PostgresStore implements Store {
   async listInboundInState(state: InboundState): Promise<InboundMessage[]> {
     const { rows } = await this.pool.query('select * from inbound_messages where state = $1 order by chert_created_at', [state]);
     return rows.map(toInbound);
+  }
+
+  async findInboundByReply(bindingId: string, replyChertId: string): Promise<InboundMessage | undefined> {
+    const { rows } = await this.pool.query(
+      'select * from inbound_messages where binding_id = $1 and reply_chert_id = $2 limit 1', [bindingId, replyChertId]);
+    return rows[0] ? toInbound(rows[0]) : undefined;
   }
 
   async claimNotice(bindingId: string, kind: string, at: Date, quietSince: Date): Promise<boolean> {

@@ -78,6 +78,21 @@ function contract(name: string, make: () => Promise<Store>) {
       expect((await store.listOpenCalls()).map(c => c.callId)).not.toContain('call-1');
     });
 
+    it('finds a journaled text by the Chert id of the reply sent for it', async () => {
+      const { id } = await store.createBinding();
+      const other = await store.createBinding();
+      const base = {
+        chertCreatedAt: new Date('2026-11-30T10:00:01Z'), textSealed: null, replySealed: null, replyChertState: 'pending',
+        outcome: null, attempts: 0, notBefore: null,
+      };
+      await store.insertInbound({ ...base, bindingId: id, chertMessageId: 'm1', state: 'replied', replyChertId: 'out-1' });
+      await store.insertInbound({ ...base, bindingId: id, chertMessageId: 'm2', state: 'queued', replyChertId: null, replyChertState: null });
+      await store.insertInbound({ ...base, bindingId: other.id, chertMessageId: 'm9', state: 'replied', replyChertId: 'out-9' });
+      expect(await store.findInboundByReply(id, 'out-1')).toMatchObject({ chertMessageId: 'm1', replyChertState: 'pending' });
+      expect(await store.findInboundByReply(id, 'out-9')).toBeUndefined();
+      expect(await store.findInboundByReply(id, 'nope')).toBeUndefined();
+    });
+
     it('grants one notice of a kind per quiet window, per binding, and takes back a claim whose notice was not sent', async () => {
       const { id } = await store.createBinding();
       const other = await store.createBinding();

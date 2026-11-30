@@ -149,6 +149,8 @@ export interface Store {
   listInbound(bindingId: string, states: InboundState[], limit: number): Promise<InboundMessage[]>;
   /** Every message in a state, across bindings (start-up recovery). */
   listInboundInState(state: InboundState): Promise<InboundMessage[]>;
+  /** The message of a binding whose reply Chert knows by `replyChertId`, to read the reply's delivery state back. */
+  findInboundByReply(bindingId: string, replyChertId: string): Promise<InboundMessage | undefined>;
 
   /**
    * Claims the right to send a connector notice of `kind` to a binding's owner: true, and `at` recorded, when the last

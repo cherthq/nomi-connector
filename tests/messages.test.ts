@@ -273,6 +273,49 @@ describe('iMessage loop', () => {
   });
 });
 
+describe('delivery states', () => {
+  it('reads Chert\'s state of a sent reply back into the journal, and never sends again because of it', async () => {
+    const h = harness();
+    const binding = await h.readyBinding();
+    const text = h.inbound('m1', 'hi', T0);
+    h.setList([text]);
+    const loop = new MessageLoop(h.deps, binding);
+    await loop.pollOnce();
+    expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ state: 'replied', replyChertId: 'out-1', replyChertState: 'pending' });
+    const outbound = (state: string) => h.inbound('out-1', 'reply to hi', T0 + 5, { direction: 'outbound', state });
+    for (const [state, expected] of [['dispatching', 'dispatching'], ['unknown', 'unknown'], ['pending', 'unknown'], ['sent', 'sent']] as const) {
+      h.setList([outbound(state), text]);
+      await loop.pollOnce();
+      expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ state: 'replied', replyChertState: expected });
+    }
+    expect(h.sent).toHaveLength(1);
+    expect(h.asked).toHaveLength(1);
+    expect(h.logs.join('\n')).toMatch(/"reply_state".*"state":"unknown"/);
+  });
+
+  it('looks a state up only when it changed, and ignores outbound texts that are not replies', async () => {
+    const h = harness();
+    const binding = await h.readyBinding();
+    let lookups = 0;
+    const find = h.store.findInboundByReply.bind(h.store);
+    h.store.findInboundByReply = async (...args) => { lookups += 1; return find(...args); };
+    h.setList([h.inbound('m1', 'hi', T0)]);
+    const loop = new MessageLoop(h.deps, binding);
+    await loop.pollOnce();
+    h.setList([
+      h.inbound('notice-x', 'Chert: a notice', T0 + 3, { direction: 'outbound', state: 'sent' }),
+      h.inbound('out-1', 'reply to hi', T0 + 5, { direction: 'outbound', state: 'sent' }),
+      h.inbound('m1', 'hi', T0),
+    ]);
+    await loop.pollOnce();
+    await loop.pollOnce();
+    await loop.pollOnce();
+    expect(lookups).toBe(2);
+    expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ replyChertState: 'sent' });
+    expect(h.sent).toHaveLength(1);
+  });
+});
+
 describe('connector notices', () => {
   it('sends one notice of a kind per binding in 30 minutes, and records later cases without a text', async () => {
     const h = harness({ chat: async () => { throw new NomiError('quota_exhausted', 'LimitExceeded', 400); } });

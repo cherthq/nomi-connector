@@ -90,6 +90,13 @@ export class MemoryStore implements Store {
     return [...this.inbound.values()].filter(m => m.state === state).map(m => ({ ...m }));
   }
 
+  async findInboundByReply(bindingId: string, replyChertId: string): Promise<InboundMessage | undefined> {
+    for (const message of this.inbound.values()) {
+      if (message.bindingId === bindingId && message.replyChertId === replyChertId) return { ...message };
+    }
+    return undefined;
+  }
+
   async claimNotice(bindingId: string, kind: string, at: Date, quietSince: Date): Promise<boolean> {
     const key = `${bindingId}:${kind}`;
     const last = this.notices.get(key);

@@ -55,6 +55,11 @@ export type NoticeKind = 'busy' | 'quota' | 'key_invalid' | 'nomi_missing' | 'to
 
 const backoff = (attempt: number, base: number, cap: number) => Math.min(cap, base * 2 ** Math.max(0, attempt - 1));
 
+/** Chert's send states (`pending`, `dispatching`, `sent`, `unknown`, `cancelled`); anything else shaped like one is kept too. */
+const DELIVERY_STATE = /^[a-z_]{1,32}$/;
+/** States after which Chert does no more work on a send. */
+const FINAL_DELIVERY = new Set(['sent', 'unknown', 'cancelled']);
+
 /** A sentence end, possibly closed by quotes or brackets, at the end of the text before a candidate cut. */
 const SENTENCE_END = /[.!?…]["'”’)\]]*$/;
 
@@ -104,6 +109,8 @@ export class MessageLoop {
   private stopped = false;
   /** Ids already offered to pairing while the binding is in setup; setup texts are not journaled. */
   private readonly seenInSetup = new Set<string>();
+  /** Chert's delivery state of each outbound text in the last list read, so the journal is read only on a change. */
+  private readonly outboundStates = new Map<string, string>();
   private readonly unsubscribe: () => void;
 
   constructor(private readonly deps: MessageLoopDeps, private binding: Binding) {
@@ -168,10 +175,35 @@ export class MessageLoop {
         if (inserted) added += 1;
       }
       if (added) this.deps.log.info('texts_received', { binding_id: binding.id, count: added });
+      await this.readBackStates(binding, items);
     } finally {
       this.polling = false;
     }
     await this.drain();
+  }
+
+  /**
+   * Copies Chert's delivery state of the replies we sent (matched by the Chert id stored with each) into the journal, so
+   * the operator view can count sent against unknown. A final state never goes back to an earlier one, and no state,
+   * `unknown` included, makes the loop send anything again.
+   */
+  private async readBackStates(binding: Binding, items: SharedMessage[]): Promise<void> {
+    const { store, log } = this.deps;
+    const listed = new Set<string>();
+    for (const m of items) {
+      if (m.direction !== 'outbound' || !m.state || !DELIVERY_STATE.test(m.state)) continue;
+      if (binding.chertLineId && m.line_id && m.line_id !== binding.chertLineId) continue;
+      listed.add(m.id);
+      if (this.outboundStates.get(m.id) === m.state) continue;
+      const row = await store.findInboundByReply(binding.id, m.id);
+      const backwards = FINAL_DELIVERY.has(row?.replyChertState ?? '') && !FINAL_DELIVERY.has(m.state);
+      if (row && row.replyChertState !== m.state && !backwards) {
+        await store.transitionInbound(binding.id, row.chertMessageId, [row.state], { replyChertState: m.state });
+        log.info('reply_state', { binding_id: binding.id, message_id: row.chertMessageId, state: m.state });
+      }
+      this.outboundStates.set(m.id, m.state);
+    }
+    for (const id of this.outboundStates.keys()) if (!listed.has(id)) this.outboundStates.delete(id);
   }
 
   /** Answers due texts in Chert order. Stops at the first one that must wait, so order is kept. */
