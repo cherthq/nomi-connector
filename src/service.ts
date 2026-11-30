@@ -9,6 +9,7 @@ import { Secrets } from './core/secrets.js';
 import { SetupService } from './core/setup.js';
 import type { Logger } from './log.js';
 import { NomiClient } from './nomi/client.js';
+import { Ops } from './ops.js';
 import { Sealer } from './seal.js';
 import { MemoryStore } from './store/memory.js';
 import { PostgresStore } from './store/postgres.js';
@@ -102,7 +103,8 @@ export async function startService(config: Config, log: Logger, overrides: Servi
     },
   });
 
-  const app = createApp({ setup, sealer, config, log });
+  const ops = new Ops({ store, log, running: () => supervisor?.counts() ?? { loops: 0, holders: 0 } });
+  const app = createApp({ setup, sealer, config, log, ops });
   const server = serve({ fetch: app.fetch, port: overrides.port ?? config.port, hostname: overrides.port === undefined ? '0.0.0.0' : '127.0.0.1' });
   await new Promise<void>(resolve => (server.listening ? resolve() : server.once('listening', () => resolve())));
   const port = (server.address() as AddressInfo).port;

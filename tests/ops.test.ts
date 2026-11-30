@@ -1,13 +1,18 @@
+import { randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
+import { loadConfig } from '../src/config.js';
 import { createLogger } from '../src/log.js';
 import {
-  buildCommit, CALLS_CAP, codeKey, countCalls, countReplies, countTexts, median, Ops, READY_REUSE_MS,
+  buildCommit, CALLS_CAP, codeKey, compactSummary, countCalls, countReplies, countTexts, median, Ops, READY_REUSE_MS,
 } from '../src/ops.js';
+import { startService } from '../src/service.js';
 import { MemoryStore } from '../src/store/memory.js';
 import type { CallRecord, InboundMessage, InboundTally, Store } from '../src/store/types.js';
-import { CREDENTIAL_PATTERN, NOMI_KEY, OWNER_PHONE, TOKENS } from './helpers/setup-fakes.js';
+import { createApp } from '../src/web/app.js';
+import { CREDENTIAL_PATTERN, harness, NOMI_KEY, OWNER_PHONE, ready, TOKENS } from './helpers/setup-fakes.js';
 
 const OPERATOR_TOKEN = 'operator-token-for-tests-0123456789abcdef';
+const AUTH = { authorization: `Bearer ${OPERATOR_TOKEN}` };
 /** Words a person might text; none may appear in any operator answer. */
 const WORDS = 'meet me at the lake at noon';
 const FAILURE = 'connect ECONNREFUSED db.internal.example:5432 password=hunter2';
@@ -215,5 +220,144 @@ describe('readiness', () => {
     t += 2;
     await ops.ready();
     expect(store.pings).toBe(2);
+  });
+});
+
+describe('health, readiness and operator routes', () => {
+  function app(options: { operatorToken?: string; store?: ProbeStore; wired?: boolean } = {}) {
+    const h = harness({ operatorToken: options.operatorToken });
+    const store = options.store ?? h.store;
+    const ops = new Ops({ store, log: h.log, running: () => ({ loops: 1, holders: 0 }), env: { BUILD_COMMIT: 'b8c5f3b' } });
+    const web = options.wired === false ? h.app : createApp({ setup: h.setup, sealer: h.sealer, config: h.config, log: h.log, clock: h.now, ops });
+    return { h, web };
+  }
+
+  it('answers the health check without touching the store', async () => {
+    const store = new ProbeStore();
+    store.mode = 'fail';
+    const { web } = app({ store });
+    const res = await web.request('/healthz');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+    expect(store.pings).toBe(0);
+  });
+
+  it('answers readiness 200 with a working store and 503 without, with the security headers and no detail', async () => {
+    const good = await app().web.request('/readyz');
+    expect(good.status).toBe(200);
+    expect(await good.json()).toEqual({ ok: true, store: 'ok' });
+    expect(good.headers.get('cache-control')).toBe('no-store');
+    expect(good.headers.get('content-security-policy')).toContain("default-src 'none'");
+
+    const store = new ProbeStore();
+    store.mode = 'fail';
+    const { h, web } = app({ store });
+    const bad = await web.request('/readyz');
+    expect(bad.status).toBe(503);
+    const text = await bad.text();
+    expect(JSON.parse(text)).toEqual({ ok: false, store: 'error' });
+    expectNothingPrivate(text + h.logs.join('\n'));
+
+    const unwired = await app({ wired: false }).web.request('/readyz');
+    expect(unwired.status).toBe(503);
+  });
+
+  it('hides both operator routes without the right bearer token', async () => {
+    const off = app();
+    for (const path of ['/operator/bindings', '/operator/summary']) {
+      expect((await off.web.request(path, { headers: AUTH })).status).toBe(404);
+    }
+    const { web } = app({ operatorToken: OPERATOR_TOKEN });
+    for (const path of ['/operator/bindings', '/operator/summary']) {
+      expect((await web.request(path)).status).toBe(404);
+      expect((await web.request(path, { headers: { authorization: `Bearer ${OPERATOR_TOKEN}x` } })).status).toBe(404);
+      expect((await web.request(path, { headers: { authorization: OPERATOR_TOKEN } })).status).toBe(404);
+      expect((await web.request(path, { headers: { authorization: `bearer ${OPERATOR_TOKEN}` } })).status).toBe(404);
+    }
+    const unwired = app({ operatorToken: OPERATOR_TOKEN, wired: false });
+    expect((await unwired.web.request('/operator/summary', { headers: AUTH })).status).toBe(404);
+    expect((await unwired.web.request('/operator/bindings', { headers: AUTH })).status).toBe(200);
+  });
+
+  it('keeps the binding fields on /operator/bindings and adds the activity, counts only', async () => {
+    const { h, web } = app({ operatorToken: OPERATOR_TOKEN });
+    const session = await ready(h);
+    await seed(h.store, session.bindingId);
+    const res = await web.request('/operator/bindings', { headers: AUTH });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    const text = await res.text();
+    const body = JSON.parse(text);
+    expect(body.states).toEqual({ setup: 0, ready: 1, needs_attention: 0, disconnected: 0 });
+    expect(body.reasons).toEqual({});
+    expect(body.bindings).toEqual([{ id: session.bindingId, state: 'ready', reason: null }]);
+    expect(body.process).toMatchObject({ commit: 'b8c5f3b' });
+    expect(body.supervisor).toEqual({ loops: 1, holders: 0 });
+    expect(body.texts.failed).toEqual({ total: 3, by_outcome: { nomi_quota: 2, other: 1 } });
+    expect(body.replies).toMatchObject({ sent: 3, pending: 1, unknown: 1 });
+    expect(body.calls.states.declined).toEqual({ total: 1, by_outcome: { not_owner: 1 } });
+    expectNothingPrivate(text);
+  });
+
+  it('answers /operator/summary in short form without binding ids', async () => {
+    const { h, web } = app({ operatorToken: OPERATOR_TOKEN });
+    const session = await ready(h);
+    await seed(h.store, session.bindingId);
+    const res = await web.request('/operator/summary', { headers: AUTH });
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    const body = JSON.parse(text);
+    expect(body).toMatchObject({
+      commit: 'b8c5f3b', loops: 1, holders: 0,
+      bindings: { setup: 0, ready: 1, needs_attention: 0, disconnected: 0 },
+      attention: {},
+      texts_24h: { total: 13, open: 2, replied: 3, uncertain: 2, reply_unknown: 1, failed: 3, expired: 1, skipped: 1 },
+      replies_24h: { sent: 3, pending: 1, unknown: 1 },
+      calls_24h: {
+        total: 4, capped: false, states: { ended: 2, failed: 1, declined: 1 },
+        median: { greeting_ms: 1000, first_audio_p50_ms: 1400, nomi_p50_ms: 1100, turns: 2 },
+        max: { greeting_ms: 3000, first_audio_p50_ms: 1600, nomi_p50_ms: 1300, turns: 4 },
+      },
+    });
+    expect(typeof body.uptime_s).toBe('number');
+    expect(text).not.toContain(session.bindingId);
+    expectNothingPrivate(text);
+  });
+
+  it('builds the same short form from the parts', () => {
+    const activity = {
+      at: '2026-11-30T12:00:00.000Z', window_hours: 24, process: { uptime_s: 5, commit: null, node: 'v22' }, supervisor: null,
+      texts: countTexts([]), replies: countReplies([]), calls: countCalls([], CALLS_CAP),
+    };
+    expect(compactSummary({ states: { setup: 0, ready: 0, needs_attention: 0, disconnected: 0 }, reasons: {} }, activity)).toEqual({
+      at: '2026-11-30T12:00:00.000Z', commit: null, uptime_s: 5, loops: null, holders: null,
+      bindings: { setup: 0, ready: 0, needs_attention: 0, disconnected: 0 }, attention: {},
+      texts_24h: { total: 0, open: 0, replied: 0, uncertain: 0, reply_unknown: 0, failed: 0, expired: 0, skipped: 0 },
+      replies_24h: { sent: 0, pending: 0, unknown: 0 },
+      calls_24h: { total: 0, capped: false, states: {}, median: {}, max: {} },
+    });
+  });
+});
+
+describe('service wiring', () => {
+  it('serves readiness and the supervisor counts over HTTP', async () => {
+    const config = loadConfig({
+      CONNECTOR_SEAL_KEY: randomBytes(32).toString('base64'), PUBLIC_ORIGIN: 'http://127.0.0.1:9', OPERATOR_TOKEN,
+      CHERT_ORIGIN: 'http://127.0.0.1:9', NOMI_ORIGIN: 'http://127.0.0.1:9', CHERT_RELAY_ORIGIN: 'http://127.0.0.1:9',
+    });
+    const service = await startService(config, silent, { store: new MemoryStore(), port: 0 });
+    try {
+      const health = await fetch(`${service.url}/healthz`);
+      expect(health.status).toBe(200);
+      const readiness = await fetch(`${service.url}/readyz`);
+      expect(readiness.status).toBe(200);
+      expect(await readiness.json()).toEqual({ ok: true, store: 'ok' });
+      const summary = await fetch(`${service.url}/operator/summary`, { headers: AUTH });
+      expect(summary.status).toBe(200);
+      expect(await summary.json()).toMatchObject({ loops: 0, holders: 0, bindings: { ready: 0 }, texts_24h: { total: 0 } });
+      expect((await fetch(`${service.url}/operator/summary`)).status).toBe(404);
+    } finally {
+      await service.stop();
+    }
   });
 });

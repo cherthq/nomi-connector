@@ -5,12 +5,14 @@ import { getCookie, setCookie } from 'hono/cookie';
 import type { Config } from '../config.js';
 import { SAY, SetupError, type SetupService } from '../core/setup.js';
 import type { Logger } from '../log.js';
+import { compactSummary, type Ops } from '../ops.js';
 import type { Sealer } from '../seal.js';
 import type { SetupSession } from '../store/types.js';
 import { renderNotFound, renderPage } from './pages.js';
 
 /**
- * The connector's own web page: setup, status, disconnect, avatars, a health check and a read-only operator route.
+ * The connector's own web page: setup, status, disconnect, avatars, health and readiness checks, and read-only operator
+ * routes.
  *
  * The browser holds one signed, HttpOnly, SameSite=Lax cookie with the setup session id (Secure when the origin is
  * https). Every POST must come from this origin (its Origin header) and carry the session's form token. The pages post
@@ -23,6 +25,8 @@ export interface WebDeps {
   config: Config;
   log: Logger;
   clock?: () => Date;
+  /** Readiness and the operator's activity counts. Without it `/readyz` answers 503 and the operator view has bindings only. */
+  ops?: Ops;
 }
 
 export type AppEnv = { Variables: { nonce: string } };
@@ -32,7 +36,7 @@ const FOREIGN = 'This request did not come from this page. Reload the page and t
 const BROKEN = 'Something went wrong. Try again in a moment.';
 
 export function createApp(deps: WebDeps): Hono<AppEnv> {
-  const { setup, sealer, config, log } = deps;
+  const { setup, sealer, config, log, ops } = deps;
   const app = new Hono<AppEnv>();
   const secure = config.publicOrigin.startsWith('https://');
   const cookieName = secure ? '__Host-nomi_setup' : 'nomi_setup';
@@ -111,7 +115,14 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
       : c.json({ ok: false, error: BROKEN }, 500);
   });
 
+  /** Liveness for the platform: the process answers. Cheap on purpose; it touches no store and no service. */
   app.get('/healthz', c => c.json({ ok: true }));
+
+  /** Readiness: the store answers a trivial query in time. 503 otherwise, and when no check is wired. */
+  app.get('/readyz', async c => {
+    const readiness = ops ? await ops.ready() : { ok: false, store: 'error' as const };
+    return c.json(readiness, readiness.ok ? 200 : 503);
+  });
 
   app.get('/', async c => {
     const session = await sessionFrom(c);
@@ -207,14 +218,33 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
     return c.body(new Uint8Array(avatar.bytes), 200, { 'Content-Type': avatar.contentType });
   });
 
-  /** Counts by state and reason for the operator, behind a bearer token. Without the right token it does not exist. */
-  app.get('/operator/bindings', async c => {
+  /**
+   * The operator routes exist only for the right bearer token: without `OPERATOR_TOKEN`, or with any other header, they
+   * answer 404 like an unknown path. Both sides are hashed first, so the comparison takes the same time for any input.
+   */
+  const operator = (c: Context<AppEnv>): boolean => {
     const token = config.operatorToken;
-    if (!token) return c.notFound();
+    if (!token) return false;
     const given = createHash('sha256').update(c.req.header('authorization') ?? '').digest();
     const expected = createHash('sha256').update(`Bearer ${token}`).digest();
-    if (!timingSafeEqual(given, expected)) return c.notFound();
-    return c.json(await setup.operatorSummary());
+    return timingSafeEqual(given, expected);
+  };
+
+  /**
+   * Counts for the operator: bindings by state and reason (with binding ids), and, when wired, texts, replies and calls
+   * of the last 24 hours, the running work and the process. Counts and codes only.
+   */
+  app.get('/operator/bindings', async c => {
+    if (!operator(c)) return c.notFound();
+    const bindings = await setup.operatorSummary();
+    return c.json(ops ? { ...bindings, ...(await ops.activity()) } : bindings);
+  });
+
+  /** The same counts in short form, without binding ids. */
+  app.get('/operator/summary', async c => {
+    if (!operator(c) || !ops) return c.notFound();
+    const [bindings, activity] = await Promise.all([setup.operatorSummary(), ops.activity()]);
+    return c.json(compactSummary(bindings, activity));
   });
 
   return app;
