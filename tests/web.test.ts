@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { SAY, TRIAL_POLL_MS, TRIAL_SAY } from '../src/core/setup.js';
+import { ASSET_CACHE, LOGO } from '../src/web/assets.js';
 import {
   CHERT_ORIGIN, CREDENTIAL_PATTERN, harness, type Harness, LINE_NUMBER, NOMI_A, NOMI_KEY, OWNER_PHONE, PROJECT, ready, TOKENS,
 } from './helpers/setup-fakes.js';
@@ -410,5 +411,22 @@ describe('web security', () => {
     const h = harness();
     expect((await h.app.request('/nope')).status).toBe(404);
     expect((await h.app.request(`/avatar/${NOMI_A}`)).status).toBe(404);
+  });
+
+  it('serves the Chert logo from this origin, cached for a year under a URL with its digest', async () => {
+    const h = harness();
+    expect(LOGO.src).toMatch(/^\/assets\/chert-logo\.png\?v=[0-9a-f]{12}$/);
+    const res = await h.app.request(LOGO.src);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('image/png');
+    expect(res.headers.get('cache-control')).toBe(ASSET_CACHE);
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(res.headers.get('content-security-policy')).toContain("default-src 'none'");
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    expect([...bytes.subarray(0, 8)]).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    expect(bytes.byteLength).toBe(10_896);
+    const unknown = await h.app.request('/assets/other.png');
+    expect(unknown.status).toBe(404);
+    expect(unknown.headers.get('cache-control')).toBe('no-store');
   });
 });

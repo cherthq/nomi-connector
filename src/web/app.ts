@@ -7,6 +7,7 @@ import { SAY, SetupError, type SetupService } from '../core/setup.js';
 import type { Logger } from '../log.js';
 import type { Sealer } from '../seal.js';
 import type { SetupSession } from '../store/types.js';
+import { ASSET_CACHE, ASSETS } from './assets.js';
 import { renderNotFound, renderPage } from './pages.js';
 
 /**
@@ -112,6 +113,13 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
   });
 
   app.get('/healthz', c => c.json({ ok: true }));
+
+  /** The pages' own files, such as the Chert logo. Each URL carries a digest of the bytes, so a year of caching is safe. */
+  app.get('/assets/:name', c => {
+    const asset = ASSETS.get(c.req.path);
+    if (!asset) return c.notFound();
+    return c.body(asset.bytes, 200, { 'Content-Type': asset.contentType, 'Cache-Control': ASSET_CACHE });
+  });
 
   app.get('/', async c => {
     const session = await sessionFrom(c);
