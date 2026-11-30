@@ -2,6 +2,10 @@
 
 Text your existing Nomi over iMessage, and call it on FaceTime Audio, on a Chert line.
 
+**Status: live, pilot next.** The connector is built, tested (unit, Postgres, end-to-end against local fakes, and a live
+voice test on LiveKit with a stand-in reply) and deployed. The first supervised run with a real Nomi account and phone
+is the next step: text a detail, call and ask about it, then text again. Until then, treat it as a pilot.
+
 Every text and every spoken turn goes to the same Nomi main chat through the Nomi API. Nomi keeps the personality, the
 conversation and the memory; the connector only carries words between Chert and Nomi. Chert hosts the connector, the
 Apple line, the media and the speech services, so a person needs no terminal, server, LiveKit account or speech key.
@@ -140,7 +144,17 @@ Setting it, or changing it, signs everyone out once and ends live pairing codes;
 
 ## Development
 
-See [AGENTS.md](AGENTS.md) for the layout, the commands, and the invariants the tests protect.
+See [AGENTS.md](AGENTS.md) for the layout, the commands, and the invariants the tests protect. `PLAN.md` is the
+original integration plan, with the decisions taken during the build in its section 5a.
+
+```sh
+npm test                                   # unit, store (Postgres 16 when installed) and end-to-end tests
+node scripts/preview-pages.ts 4317         # every page with sample data at http://127.0.0.1:4317/
+LIVEKIT_URL=... LIVEKIT_API_KEY=... LIVEKIT_API_SECRET=... OPENAI_API_KEY=... npx tsx scripts/voice-smoke.ts
+```
+
+The last line runs a real call room on a LiveKit project with a stand-in reply (no phone, no Nomi key) and prints
+timings only.
 
 ## References
 
