@@ -5,14 +5,15 @@ import { Room, RoomEvent, type RemoteParticipant } from '@livekit/rtc-node';
 import type { ReadableStream } from 'node:stream/web';
 import type { Logger } from '../log.js';
 import { CallMetrics } from './metrics.js';
+import { StreamingSpeech, openaiSpeechTransport, type SpeechTransport } from './tts.js';
 import { answerTurn } from './turn.js';
 
 /**
  * The voice side of one call, run in this process: the connector's agent joins the call's room with its own token, hears
  * the line's bridge, turns each finished caller turn into text, sends it to Nomi through `reply`, and speaks the answer.
  *
- * The voice pipeline is LiveKit's `voice.AgentSession` with Silero voice activity detection and OpenAI speech to text
- * and text to speech. It has no language model of its own: Nomi answers. The session only runs `llmNode` when it has a
+ * The voice pipeline is LiveKit's `voice.AgentSession` with Silero voice activity detection, OpenAI speech to text, and
+ * OpenAI text to speech that plays as it arrives (tts.ts). It has no language model of its own: Nomi answers. The session only runs `llmNode` when it has a
  * model of the `llm.LLM` kind (with none it drops every finished turn), so it gets a stand-in model that is never
  * called, and the agent's `llmNode` does the Nomi turn instead.
  */
@@ -81,8 +82,12 @@ export function quietVoiceLogs(): void {
 }
 
 export class LiveKitVoice implements VoiceRunner {
+  /** One pool of speech connections for every call of the process. */
+  private readonly speech: SpeechTransport;
+
   constructor(private readonly settings: VoiceSettings, private readonly log: Logger) {
     quietVoiceLogs();
+    this.speech = openaiSpeechTransport({ apiKey: settings.openaiApiKey });
   }
 
   async prewarm(): Promise<void> {
@@ -90,7 +95,7 @@ export class LiveKitVoice implements VoiceRunner {
   }
 
   start(spec: VoiceCallSpec): VoiceCall {
-    return new LiveKitVoiceCall(spec, this.settings, this.log);
+    return new LiveKitVoiceCall(spec, this.settings, this.speech, this.log);
   }
 }
 
@@ -158,7 +163,10 @@ class LiveKitVoiceCall implements VoiceCall {
   private greetAskedAt: number | undefined;
   private greeted = false;
 
-  constructor(private readonly spec: VoiceCallSpec, private readonly settings: VoiceSettings, private readonly log: Logger) {
+  constructor(
+    private readonly spec: VoiceCallSpec, private readonly settings: VoiceSettings, private readonly speech: SpeechTransport,
+    private readonly log: Logger,
+  ) {
     this.ended = new Promise(resolve => { this.resolveEnded = resolve; });
     this.joined = this.join();
     this.joined.then(
@@ -219,7 +227,7 @@ class LiveKitVoiceCall implements VoiceCall {
     const session = new voice.AgentSession({
       vad,
       stt: new openai.STT({ apiKey: this.settings.openaiApiKey, model: this.settings.sttModel, language: 'en', useRealtime: this.settings.sttStreaming === true }),
-      tts: new openai.TTS({ apiKey: this.settings.openaiApiKey, model: this.settings.ttsModel, voice: this.settings.ttsVoice as openai.TTSVoices }),
+      tts: new StreamingSpeech({ transport: this.speech, model: this.settings.ttsModel, voice: this.settings.ttsVoice }),
       llm: new NomiTurnModel(),
       turnHandling: {
         // Voice activity alone decides a turn: no cloud turn detector. The wait after speech is longer than usual
