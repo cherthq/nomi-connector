@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { ChertControl, ChertError, last4, normalizePhone } from '../src/chert/control.js';
 import { loadConfig } from '../src/config.js';
 import { Companion } from '../src/core/companion.js';
@@ -29,6 +29,26 @@ describe('sealing', () => {
     expect(rotated.open(old, 'aad')).toBe('value');
     expect(rotated.stale(old)).toBe(true);
     expect(rotated.stale(rotated.seal('value', 'aad'))).toBe(false);
+  });
+
+  it('keeps setup cookies, form tokens and pairing digests valid when a new current key is added', () => {
+    const before = new Sealer(new Map([[1, key1]]));
+    const rotated = new Sealer(new Map([[1, key1], [2, key2]]));
+    const cookie = (sealer: Sealer) => createHmac('sha256', sealer.signingKey()).update('nomi-setup-session\u0000id').digest('base64url');
+    expect(cookie(rotated)).toBe(cookie(before));
+    expect(rotated.digest('ABC234', 'pairing')).toBe(before.digest('ABC234', 'pairing'));
+    // Rotation seals with the new key, while signing stays on the lowest configured version.
+    expect(rotated.seal('value', 'aad').startsWith('v2.')).toBe(true);
+  });
+
+  it('signs with a separate session key when one is set, through every seal key rotation', () => {
+    const session = randomBytes(32);
+    const first = new Sealer(new Map([[1, key1]]), session);
+    const later = new Sealer(new Map([[2, key2]]), session);
+    expect(later.signingKey().equals(first.signingKey())).toBe(true);
+    expect(later.digest('ABC234', 'pairing')).toBe(first.digest('ABC234', 'pairing'));
+    expect(first.signingKey().equals(new Sealer(new Map([[1, key1]])).signingKey())).toBe(false);
+    expect(() => new Sealer(new Map([[1, key1]]), Buffer.alloc(16))).toThrow(/32 bytes/);
   });
 });
 
@@ -62,6 +82,12 @@ describe('config', () => {
     const config = loadConfig({ ...base, CONNECTOR_SEAL_KEY_VERSION: '2', CONNECTOR_SEAL_KEY_V1: randomBytes(32).toString('base64') });
     expect([...config.sealKeys.keys()].sort()).toEqual([1, 2]);
     expect(() => loadConfig({ ...base, LIVEKIT_URL: 'https://x', LIVEKIT_API_KEY: 'k', LIVEKIT_API_SECRET: 's' })).toThrow(/wss/);
+  });
+  it('reads an optional session key of 32 bytes', () => {
+    expect(loadConfig(base).sessionKey).toBeUndefined();
+    const key = randomBytes(32);
+    expect(loadConfig({ ...base, CONNECTOR_SESSION_KEY: key.toString('base64') }).sessionKey?.equals(key)).toBe(true);
+    expect(() => loadConfig({ ...base, CONNECTOR_SESSION_KEY: randomBytes(16).toString('base64') })).toThrow(/CONNECTOR_SESSION_KEY/);
   });
 });
 

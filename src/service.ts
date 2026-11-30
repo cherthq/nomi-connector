@@ -43,7 +43,7 @@ export interface Service {
 
 /** Builds and starts the whole connector: store, setup, message loops, line holders and the web pages. */
 export async function startService(config: Config, log: Logger, overrides: ServiceOverrides = {}): Promise<Service> {
-  const sealer = new Sealer(config.sealKeys);
+  const sealer = new Sealer(config.sealKeys, config.sessionKey);
 
   let store: Store;
   if (overrides.store) store = overrides.store;

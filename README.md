@@ -115,10 +115,15 @@ FAIL or SKIP for each check, never the token, and exits 1 when a check fails. No
 2. Move the current key to `CONNECTOR_SEAL_KEY_V1`, set the new key as `CONNECTOR_SEAL_KEY` with
    `CONNECTOR_SEAL_KEY_VERSION=2`, and deploy. The new version must be the highest one configured.
 3. New values are sealed with version 2. A stored credential sealed with version 1 still opens, and is sealed again with
-   version 2 when it is next read. Ready bindings keep working; a setup in progress starts again, because the setup
-   cookie, form tokens and pairing codes derive from the current key.
+   version 2 when it is next read. Ready bindings, setups in progress, status pages and live pairing codes keep working:
+   the setup cookie, form tokens and pairing codes derive from the lowest version configured, which is still 1.
 4. Remove `CONNECTOR_SEAL_KEY_V1` only when no stored value starts with `v1.` (`binding_secrets.sealed`, the
-   `*_sealed` columns of `inbound_messages` and `setup_sessions`). A value whose key is gone does not open.
+   `*_sealed` columns of `inbound_messages` and `setup_sessions`). A value whose key is gone does not open. Removing
+   it moves the setup cookies to the next lowest version, which signs everyone out once.
+
+**Session key.** To keep people signed in through every rotation, set `CONNECTOR_SESSION_KEY` (32 random bytes in
+base64, `openssl rand -base64 32`). It then signs setup cookies, form tokens and pairing codes instead of a seal key.
+Setting it, or changing it, signs everyone out once and ends live pairing codes; ready bindings keep working.
 
 ## Security
 
