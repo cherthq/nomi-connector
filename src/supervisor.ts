@@ -43,7 +43,8 @@ export class Supervisor {
   async start(): Promise<void> {
     await this.reconcile();
     this.pollTimer = setInterval(() => this.pollAll(), this.deps.pollIntervalMs);
-    this.reconcileTimer = setInterval(() => void this.reconcile(), this.deps.reconcileMs ?? 15_000);
+    // Often enough that a new setup starts polling for its pairing text within seconds; one small read each time.
+    this.reconcileTimer = setInterval(() => void this.reconcile(), this.deps.reconcileMs ?? 3_000);
   }
 
   /** A binding changed (setup finished, disconnected, needs attention): reconcile now. */
