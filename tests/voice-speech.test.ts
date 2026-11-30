@@ -44,19 +44,21 @@ function fakeTransport(scripts: Array<{ status?: number; fail?: boolean; parts?:
 }
 
 describe('streaming text to speech', () => {
-  it('plays the first frames while the rest of the body is still arriving', async () => {
+  it('plays the first frame as soon as it is whole, while the rest of the body is still arriving', async () => {
     const rest = gate();
-    const { transport, attempts } = fakeTransport([{ parts: [new Uint8Array(FRAME_BYTES * 2), rest.wait, new Uint8Array(FRAME_BYTES)] }]);
+    // One whole frame, then the rest, then a tail of one sample.
+    const { transport, attempts } = fakeTransport([{ parts: [new Uint8Array(FRAME_BYTES), rest.wait, new Uint8Array(FRAME_BYTES + 2)] }]);
     const speech = new StreamingSpeech({ transport, model: 'gpt-4o-mini-tts', voice: 'ash' });
     const stream = speech.synthesize('Hello there.');
-    const first = await stream.next();
+    const first = await Promise.race([stream.next(), later(500).then(() => 'still waiting' as const)]);
+    if (first === 'still waiting') throw new Error('the first frame waited for the rest of the body');
     expect(first.done).toBe(false);
     expect(first.value!.frame.samplesPerChannel).toBe(SPEECH_SAMPLE_RATE / 50);
     expect(first.value!.final).toBe(false);
     rest.open();
     const frames = [first.value!];
     for await (const audio of stream) frames.push(audio);
-    expect(frames).toHaveLength(3);
+    expect(frames.map(f => f.frame.samplesPerChannel)).toEqual([SPEECH_SAMPLE_RATE / 50, SPEECH_SAMPLE_RATE / 50, 1]);
     expect(frames.map(f => f.final)).toEqual([false, false, true]);
     expect(attempts.map(a => a.request)).toEqual([{ model: 'gpt-4o-mini-tts', voice: 'ash', input: 'Hello there.' }]);
   });
@@ -90,7 +92,7 @@ describe('streaming text to speech', () => {
     const stream = new StreamingSpeech({ transport, model: 'm', voice: 'v', readIdleMs: 40 }).synthesize('Hi.');
     const frames = [];
     for await (const audio of stream) frames.push(audio);
-    expect(frames).toHaveLength(2);
+    expect(frames).toHaveLength(3);
     expect(attempts).toHaveLength(1);
     expect(attempts[0]!.aborted()).toBe(true);
     expect(stream.error?.name).toBe('APIConnectionError');
@@ -125,7 +127,7 @@ describe('the OpenAI speech request', () => {
       req.on('end', async () => {
         seen.push({ auth: req.headers.authorization, body: JSON.parse(raw) as Record<string, unknown>, socket: req.socket });
         res.writeHead(200, { 'content-type': 'audio/pcm' });
-        res.write(Buffer.alloc(FRAME_BYTES * 2));
+        res.write(Buffer.alloc(FRAME_BYTES));
         await second.wait;
         res.end(Buffer.alloc(FRAME_BYTES));
       });

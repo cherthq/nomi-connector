@@ -114,7 +114,10 @@ export class StreamingSpeech extends tts.TTS {
 export class SpeechChunks extends tts.ChunkedStream {
   label = 'nomi-connector.SpeechChunks';
 
-  constructor(private readonly speech: StreamingSpeech, text: string, private readonly conn: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS, signal?: AbortSignal) {
+  constructor(
+    private readonly speech: StreamingSpeech, text: string, private readonly conn: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+    signal?: AbortSignal,
+  ) {
     super(text, speech, conn, signal);
   }
 
@@ -130,7 +133,8 @@ export class SpeechChunks extends tts.ChunkedStream {
     try {
       let response: SpeechResponse;
       try {
-        response = await this.speech.options.transport({ model: this.speech.options.model, voice: this.speech.options.voice, input: this.inputText }, local.signal);
+        const { model, voice } = this.speech.options;
+        response = await this.speech.options.transport({ model, voice, input: this.inputText }, local.signal);
       } catch {
         if (this.abortSignal.aborted) return;
         throw new APIConnectionError({ message: 'speech request failed' });
@@ -141,14 +145,11 @@ export class SpeechChunks extends tts.ChunkedStream {
       }
       const idleMs = this.speech.options.readIdleMs ?? READ_IDLE_MS;
       const bytes = new AudioByteStream(SPEECH_SAMPLE_RATE, 1, FRAME_SAMPLES);
-      let held: AudioFrame | undefined;
-      // The last frame is held back so the final one can be marked as final.
-      const put = (frame: AudioFrame) => {
-        if (held) {
-          this.queue.put({ requestId, segmentId: requestId, frame: held, final: false });
-          played = true;
-        }
-        held = frame;
+      // Each frame leaves as soon as it is whole. Nothing reads `final` on a chunked stream, so no frame is held back
+      // to mark the last one; only the short tail that `flush` returns is marked.
+      const put = (frame: AudioFrame, final = false) => {
+        this.queue.put({ requestId, segmentId: requestId, frame, final });
+        played = true;
       };
       try {
         clearTimeout(timer);
@@ -160,14 +161,13 @@ export class SpeechChunks extends tts.ChunkedStream {
         }
       } catch {
         if (this.abortSignal.aborted) return;
-        throw new APIConnectionError({ message: 'speech stream broke', options: { retryable: !played && !held } });
+        throw new APIConnectionError({ message: 'speech stream broke', options: { retryable: !played } });
       }
       if (local.signal.aborted) {
         if (this.abortSignal.aborted) return;
-        throw new APIConnectionError({ message: 'speech stream stalled', options: { retryable: !played && !held } });
+        throw new APIConnectionError({ message: 'speech stream stalled', options: { retryable: !played } });
       }
-      for (const frame of bytes.flush()) put(frame);
-      if (held) this.queue.put({ requestId, segmentId: requestId, frame: held, final: true });
+      for (const frame of bytes.flush()) put(frame, true);
     } finally {
       clearTimeout(timer);
       this.abortSignal.removeEventListener('abort', stop);
