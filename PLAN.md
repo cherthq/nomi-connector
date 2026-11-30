@@ -26,7 +26,7 @@ This repository owns connector code and its tests. Any required Chert console, c
 
 ## 3. Implementation stages
 
-### Stage A — Account connection and ownership
+### Stage A: Account connection and ownership
 
 - Add a secure Nomi-key form with a direct link to the provider's key instructions; never request keys through chat or iMessage.
 - Validate the key with `GET /v1/nomis`, then populate a name/avatar picker and verify the chosen Nomi belongs to that account.
@@ -36,7 +36,7 @@ This repository owns connector code and its tests. Any required Chert console, c
 
 **Exit:** the correct user can select their Nomi, unauthorized users cannot access the binding, and credentials can be removed safely.
 
-### Stage B — iMessage first
+### Stage B: iMessage first
 
 - Receive inbound messages through the supported Chert interface for the assigned plan/line; verify authentication and project ownership.
 - Deduplicate using stable inbound message IDs and persist processing state before contacting Nomi.
@@ -47,7 +47,7 @@ This repository owns connector code and its tests. Any required Chert console, c
 
 **Exit:** one text produces one Nomi exchange and one corresponding reply, including duplicate-event and restart tests.
 
-### Stage C — FaceTime Audio
+### Stage C: FaceTime Audio
 
 - Connect the verified owner's incoming call through Chert's existing call-scoped LiveKit flow. Reuse normal line admission and readiness checks.
 - Transcribe completed speech turns, send them to the same Nomi main chat, synthesize the response, and publish audio back into the call.
@@ -59,7 +59,7 @@ This repository owns connector code and its tests. Any required Chert console, c
 
 **Exit:** a supervised call supports two-way conversation, interruption, and clean hangup; the next call can use the line normally.
 
-### Stage D — Setup and pilot
+### Stage D: Setup and pilot
 
 - Present the three-step flow from the README, hiding infrastructure setup from users.
 - Start hosted service resources only after account connection, ownership checks, and required plan availability are established.
