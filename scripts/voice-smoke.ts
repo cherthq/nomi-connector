@@ -132,7 +132,7 @@ async function main(): Promise<boolean> {
   const transcripts: string[] = [];
   let turn = 0;
   let replyAt = 0;
-  const voice = new LiveKitVoice({ openaiApiKey: openaiKey, sttModel: 'gpt-4o-mini-transcribe', ttsModel: 'gpt-4o-mini-tts', ttsVoice: 'coral', thinkingCueMs: CUE_MS }, log);
+  const voice = new LiveKitVoice({ openaiApiKey: openaiKey, sttModel: 'gpt-4o-mini-transcribe', ttsModel: 'gpt-4o-mini-tts', ttsVoice: 'coral', thinkingCueMs: CUE_MS, sttStreaming: process.env.VOICE_STT_STREAMING === '1' }, log);
 
   let t = performance.now();
   await voice.prewarm();

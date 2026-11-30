@@ -147,7 +147,7 @@ export function makeConfig(options: { voice?: boolean; publicOrigin?: string; op
     nomiOrigin: NOMI_ORIGIN,
     livekit: options.voice ? { url: 'wss://livekit.example.test', apiKey: 'lk-test', apiSecret: 'lk-test-secret' } : undefined,
     openaiApiKey: options.voice ? 'speech-test-key' : undefined,
-    voice: { sttModel: 'stt', ttsModel: 'tts', ttsVoice: 'voice', thinkingCueMs: 3000 },
+    voice: { sttModel: 'stt', ttsModel: 'tts', ttsVoice: 'voice', thinkingCueMs: 3000, sttStreaming: false },
     pollIntervalMs: 2000,
     operatorToken: options.operatorToken,
   };

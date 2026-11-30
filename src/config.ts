@@ -15,7 +15,7 @@ export interface Config {
   /** FaceTime Audio needs a LiveKit project and a speech provider. Without them the connector serves iMessage only. */
   livekit: { url: string; apiKey: string; apiSecret: string } | undefined;
   openaiApiKey: string | undefined;
-  voice: { sttModel: string; ttsModel: string; ttsVoice: string; thinkingCueMs: number };
+  voice: { sttModel: string; ttsModel: string; ttsVoice: string; thinkingCueMs: number; sttStreaming: boolean };
   pollIntervalMs: number;
   /** Bearer token for the read-only operator status route. Absent: the route is off. */
   operatorToken: string | undefined;
@@ -76,6 +76,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       ttsModel: env.VOICE_TTS_MODEL ?? 'gpt-4o-mini-tts',
       ttsVoice: env.VOICE_TTS_VOICE ?? 'coral',
       thinkingCueMs,
+      sttStreaming: env.VOICE_STT_STREAMING === '1',
     },
     pollIntervalMs,
     operatorToken,

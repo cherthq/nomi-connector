@@ -20,14 +20,23 @@ export interface TurnOptions<F> {
   /** The voice pipeline's marker that makes the text so far play at once instead of waiting for more. */
   flush: F;
   metrics: CallMetrics;
+  /**
+   * Wait this long before the words go to Nomi. A caller who goes on talking within it cancels this turn, and the next
+   * turn carries all of their words in one message: a message that reached Nomi cannot be taken back, so a sentence
+   * split by a pause must not become two.
+   */
+  settleMs?: number;
+  /** Called once, just before the words go to Nomi. */
+  onSend?(): void;
   now?: () => number;
 }
 
 export function answerTurn<F>(text: string, options: TurnOptions<F>): ReadableStream<string | F> {
   const now = options.now ?? (() => performance.now());
   let cue: ReturnType<typeof setTimeout> | undefined;
+  let settle: ReturnType<typeof setTimeout> | undefined;
   let open = true;
-  options.metrics.turns += 1;
+  let sent = false;
   return new ReadableStream<string | F>({
     start(controller) {
       const push = (chunk: string | F) => {
@@ -36,6 +45,7 @@ export function answerTurn<F>(text: string, options: TurnOptions<F>): ReadableSt
       };
       const finish = () => {
         clearTimeout(cue);
+        clearTimeout(settle);
         if (!open) return;
         open = false;
         try { controller.close(); } catch { /* the reader already went away */ }
@@ -48,25 +58,37 @@ export function answerTurn<F>(text: string, options: TurnOptions<F>): ReadableSt
           push(options.flush);
         }, options.thinkingCueMs);
       }
-      const started = now();
-      // Not returned: start() must not hold the stream until Nomi answers, or the cue could never be read.
-      void options.reply(text).then(
-        reply => {
-          options.metrics.addNomi(now() - started);
-          const spoken = speakable(reply);
-          if (spoken) push(spoken);
-          finish();
-        },
-        (error: unknown) => {
-          options.metrics.nomiErrors += 1;
-          push(lineForError(error instanceof NomiError ? error.kind : undefined));
-          finish();
-        },
-      );
+      const send = () => {
+        if (!open || sent) return;
+        sent = true;
+        options.metrics.turns += 1;
+        options.onSend?.();
+        const started = now();
+        // Not awaited: start() must not hold the stream until Nomi answers, or the cue could never be read.
+        void options.reply(text).then(
+          reply => {
+            options.metrics.addNomi(now() - started);
+            const spoken = speakable(reply);
+            if (spoken) push(spoken);
+            finish();
+          },
+          (error: unknown) => {
+            options.metrics.nomiErrors += 1;
+            push(lineForError(error instanceof NomiError ? error.kind : undefined));
+            finish();
+          },
+        );
+      };
+      const settleMs = options.settleMs ?? 0;
+      if (settleMs > 0) settle = setTimeout(send, settleMs);
+      else send();
     },
     cancel() {
       open = false;
       clearTimeout(cue);
+      clearTimeout(settle);
+      // Words that never reached Nomi go with the caller's next turn.
+      if (!sent) options.metrics.heldTurns += 1;
     },
   });
 }

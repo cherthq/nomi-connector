@@ -41,6 +41,8 @@ export interface LineHolderOptions {
   acceptVideo?: boolean;
   /** Kept after the call's resource expiry before the call is ended from this side. */
   expiryGraceMs?: number;
+  /** When Chert's call state cannot be read: how long after the bridge joins the greeting is said anyway. */
+  unsignalledGreetingDelayMs?: number;
   relay?: Pick<RelayOptions, 'welcomeTimeoutMs' | 'freshnessMs' | 'backoffMs' | 'stableMs'>;
 }
 
@@ -311,10 +313,13 @@ export class LineHolder extends EventEmitter<LineHolderEvents> {
   private async awaitBridgeReady(call: LiveCall): Promise<void> {
     const every = this.deps.options?.readinessPollMs ?? 400;
     const until = this.clock.mono() + (this.deps.options?.readinessWaitMs ?? 30_000);
-    const login = await this.deps.secrets.get(this.bindingId, 'chert_login').catch(() => undefined);
+    // The project API key does not run out; the 30-day sign-in credential is the fallback. Without either, the call
+    // would never be greeted and the line would end it, so the greeting falls back to the bridge joining.
+    const login = await this.deps.secrets.get(this.bindingId, 'chert_api_key').catch(() => undefined)
+      ?? await this.deps.secrets.get(this.bindingId, 'chert_login').catch(() => undefined);
     if (!login) {
       this.log('warn', 'call_readiness_unavailable', { call_id: call.callId });
-      return;
+      return this.greetWithoutSignal(call);
     }
     const { project_id: project, line_id: line } = call.frame;
     while (!isOver(call) && this.clock.mono() < until) {
@@ -325,8 +330,8 @@ export class LineHolder extends EventEmitter<LineHolderEvents> {
       });
       if (isOver(call)) return;
       if (state === 'refused') {
-        this.attention('chert_login_expired');
-        return;
+        this.attention('chert_key_invalid');
+        return this.greetWithoutSignal(call);
       }
       if (state === 'terminal') return void this.finish(call, 'ended', 'call_terminal');
       if (state === 'ready') return this.bridgeReady(call);
@@ -337,6 +342,22 @@ export class LineHolder extends EventEmitter<LineHolderEvents> {
     // No bridge_ready in the whole window: if the bridge never even joined, nobody is on this call.
     if (!call.voice?.bridgeSeen()) return void this.finish(call, 'failed', 'bridge_absent');
     this.log('warn', 'call_bridge_ready_missing', { call_id: call.callId });
+  }
+
+  /**
+   * Last resort when Chert's call state cannot be read: greet a moment after the line's bridge is in the room. The
+   * greeting may be clipped while FaceTime connects, but silence would certainly end the call.
+   */
+  private async greetWithoutSignal(call: LiveCall): Promise<void> {
+    const until = this.clock.mono() + (this.deps.options?.readinessWaitMs ?? 30_000);
+    while (!isOver(call) && !call.voice?.bridgeSeen() && this.clock.mono() < until) {
+      await sleep(250, undefined, { signal: call.stop.signal }).catch(() => undefined);
+    }
+    if (isOver(call) || !call.voice?.bridgeSeen()) return;
+    await sleep(this.deps.options?.unsignalledGreetingDelayMs ?? 2000, undefined, { signal: call.stop.signal }).catch(() => undefined);
+    if (isOver(call)) return;
+    this.log('warn', 'call_greeted_without_bridge_ready', { call_id: call.callId });
+    return this.bridgeReady(call);
   }
 
   private async bridgeReady(call: LiveCall): Promise<void> {

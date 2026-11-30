@@ -88,6 +88,9 @@ interface Harness {
   voice: FakeVoice;
   companions: Companions;
   readiness: CallReadiness[];
+  /** The credential each readiness read used. */
+  readinessTokens: string[];
+  secrets: Map<SecretName, string>;
   chats: string[];
   /** The next Nomi answer fails with this kind. */
   nomi: { failWith?: NomiErrorKind };
@@ -97,6 +100,7 @@ interface Harness {
 }
 
 const LOGIN = `ftu_${'L'.repeat(43)}`;
+const API_KEY = `ftk_${'K'.repeat(64)}`;
 
 describe('line holder', () => {
   let relay: FakeRelay;
@@ -345,11 +349,21 @@ describe('line holder', () => {
     expect((await h.store.getBinding(h.binding.id))?.state).toBe('disconnected');
   });
 
-  it('reports chert_login_expired when the readiness read is refused', async () => {
+  it('reports a refused readiness read and still greets once the bridge is in the room', async () => {
     h.readiness.push('refused' as CallReadiness);
     await accepted();
-    await eventually(() => h.attention.includes('chert_login_expired'));
+    await eventually(() => h.attention.includes('chert_key_invalid'));
     expect(h.voice.calls[0]!.greeted).toBe(0);
+    h.voice.calls[0]!.bridge = true;
+    await eventually(() => h.voice.calls[0]!.greeted === 1);
+  });
+
+  it('reads readiness with the project API key, which does not run out, before the sign-in credential', async () => {
+    h.secrets.set('chert_api_key', API_KEY);
+    h.readiness.push('ready');
+    await accepted();
+    await eventually(() => h.voice.calls[0]!.greeted === 1);
+    expect(h.readinessTokens[0]).toBe(API_KEY);
   });
 
   it('closes calls an earlier process left open', async () => {
@@ -382,6 +396,7 @@ async function harness(relay: FakeRelay, scope: RelayScope, existing?: MemorySto
   });
   const secrets = new Map<SecretName, string>([['connector_connection', CONNECTION_CREDENTIAL], ['owner_phone', OWNER_PHONE], ['chert_login', LOGIN]]);
   const readiness: CallReadiness[] = [];
+  const readinessTokens: string[] = [];
   const chats: string[] = [];
   const nomi: { failWith?: NomiErrorKind } = {};
   const attention: AttentionReason[] = [];
@@ -403,7 +418,8 @@ async function harness(relay: FakeRelay, scope: RelayScope, existing?: MemorySto
     binding, store, companions, log, rooms, voice,
     secrets: { get: async (_binding: string, name: SecretName) => secrets.get(name) },
     control: {
-      callReadiness: async () => {
+      callReadiness: async (token: string) => {
+        readinessTokens.push(token);
         const next = readiness.shift() ?? 'waiting';
         if ((next as string) === 'refused') throw new ChertError('unauthorized', 401, 'unauthorized');
         return next;
@@ -411,9 +427,9 @@ async function harness(relay: FakeRelay, scope: RelayScope, existing?: MemorySto
     },
     config: { relayOrigin: relay.origin },
     nomiFor: async () => ({ ...link, client: { chat: (id, text) => link.client.chat(id, text) } }),
-    options: { readinessPollMs: 20, readinessWaitMs: 2000, relay: { welcomeTimeoutMs: 500, freshnessMs: 5000, backoffMs: () => 20 } },
+    options: { readinessPollMs: 20, readinessWaitMs: 2000, unsignalledGreetingDelayMs: 20, relay: { welcomeTimeoutMs: 500, freshnessMs: 5000, backoffMs: () => 20 } },
   };
   const holder = new LineHolder(deps);
   holder.on('attention', reason => attention.push(reason));
-  return { holder, store, binding, rooms, voice, companions, readiness, chats, nomi, attention, log, deps };
+  return { holder, store, binding, rooms, voice, companions, readiness, readinessTokens, secrets, chats, nomi, attention, log, deps };
 }

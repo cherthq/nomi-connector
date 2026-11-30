@@ -57,6 +57,8 @@ export interface VoiceSettings {
   ttsModel: string;
   ttsVoice: string;
   thinkingCueMs: number;
+  /** Stream the caller's audio to the transcription service as it is spoken, instead of one request per finished segment. */
+  sttStreaming?: boolean;
 }
 
 let vadLoad: Promise<VAD> | undefined;
@@ -104,24 +106,38 @@ class NomiTurnModel extends llm.LLM {
 }
 
 class NomiAgent extends voice.Agent {
-  constructor(private readonly onTurn: (text: string) => ReadableStream<string | typeof FlushSentinel>) {
+  /** Ids of caller messages whose words already went to Nomi. */
+  private readonly sent = new Set<string>();
+
+  constructor(private readonly onTurn: (text: string, markSent: () => void) => ReadableStream<string | typeof FlushSentinel>) {
     super({ instructions: 'Carry the caller turn to Nomi and speak its reply.' });
   }
 
   override async llmNode(chatCtx: llm.ChatContext): Promise<ReadableStream<llm.ChatChunk | string | typeof FlushSentinel> | null> {
-    const text = newestUserText(chatCtx);
-    return text ? this.onTurn(text) : null;
+    const pending = unsentUserTurn(chatCtx, this.sent);
+    if (!pending) return null;
+    return this.onTurn(pending.text, () => { for (const id of pending.ids) this.sent.add(id); });
   }
 }
 
-/** The caller's newest turn. The session adds it to the context before it asks for the answer. */
-export function newestUserText(chatCtx: llm.ChatContext): string | undefined {
-  for (let i = chatCtx.items.length - 1; i >= 0; i -= 1) {
-    const item = chatCtx.items[i];
-    if (item?.type === 'message' && item.role === 'user') return item.textContent?.trim() || undefined;
+/**
+ * Everything the caller said that has not reached Nomi yet, oldest first, as one message. The session adds the newest
+ * turn to the context before it asks for the answer. A turn cut short before it reached Nomi (the caller went on
+ * talking) leaves its message unsent, so its words travel with the next turn instead of being lost.
+ */
+export function unsentUserTurn(chatCtx: llm.ChatContext, sent: ReadonlySet<string>): { text: string; ids: string[] } | undefined {
+  const messages = chatCtx.items.filter((item): item is llm.ChatMessage => item?.type === 'message' && item.role === 'user');
+  let start = 0;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (sent.has(messages[i]!.id)) { start = i + 1; break; }
   }
-  return undefined;
+  const unsent = messages.slice(start).map(m => ({ id: m.id, text: m.textContent?.trim() ?? '' })).filter(m => m.text);
+  if (!unsent.length) return undefined;
+  return { text: unsent.map(m => m.text).join(' '), ids: unsent.map(m => m.id) };
 }
+
+/** How long a turn waits before its words go to Nomi; see `settleMs` in turn.ts. */
+export const TURN_SETTLE_MS = 350;
 
 const CLOSE_TIMEOUT_MS = 3000;
 
@@ -202,14 +218,16 @@ class LiveKitVoiceCall implements VoiceCall {
     if (this.finished) return;
     const session = new voice.AgentSession({
       vad,
-      stt: new openai.STT({ apiKey: this.settings.openaiApiKey, model: this.settings.sttModel, language: 'en' }),
+      stt: new openai.STT({ apiKey: this.settings.openaiApiKey, model: this.settings.sttModel, language: 'en', useRealtime: this.settings.sttStreaming === true }),
       tts: new openai.TTS({ apiKey: this.settings.openaiApiKey, model: this.settings.ttsModel, voice: this.settings.ttsVoice as openai.TTSVoices }),
       llm: new NomiTurnModel(),
       turnHandling: {
         // Voice activity alone decides a turn: no cloud turn detector. The wait after speech is longer than usual
-        // because each turn is one Nomi message: splitting a sentence in two would cost a message and drop a reply.
+        // because each turn is one Nomi message. Measured: a 610 ms pause between two sentences split them at 900 ms,
+        // because the restart of speech is noticed only after its own detection delay. Nomi takes seconds to answer,
+        // so the extra wait costs little.
         turnDetection: 'vad',
-        endpointing: { minDelay: 900, maxDelay: 3000 },
+        endpointing: { minDelay: 1200, maxDelay: 3000 },
         interruption: { enabled: true, mode: 'vad' },
         // A guess sent before the turn is final would reach Nomi as a real message.
         preemptiveGeneration: { enabled: false },
@@ -219,7 +237,7 @@ class LiveKitVoiceCall implements VoiceCall {
     this.watch(session);
     this.session = session;
     await session.start({
-      agent: new NomiAgent(text => this.turn(text)),
+      agent: new NomiAgent((text, markSent) => this.turn(text, markSent)),
       room: this.room,
       record: false,
       inputOptions: {
@@ -236,10 +254,11 @@ class LiveKitVoiceCall implements VoiceCall {
     if (this.greetAskedAt !== undefined) this.sayGreeting();
   }
 
-  private turn(text: string): ReadableStream<string | typeof FlushSentinel> {
+  private turn(text: string, markSent: () => void): ReadableStream<string | typeof FlushSentinel> {
     this.turnEndedAt = this.speechEndedAt ?? Date.now();
     return answerTurn(text, {
       reply: this.spec.reply, thinkingCueMs: this.settings.thinkingCueMs, flush: FlushSentinel, metrics: this.stats,
+      settleMs: TURN_SETTLE_MS, onSend: markSent,
     });
   }
 

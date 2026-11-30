@@ -4,6 +4,8 @@ import { NomiError } from '../src/nomi/client.js';
 import { CallMetrics, percentile } from '../src/voice/metrics.js';
 import { THINKING_CUE, greetingFor, lineForError, speakable } from '../src/voice/speech.js';
 import { answerTurn } from '../src/voice/turn.js';
+import { unsentUserTurn } from '../src/voice/session.js';
+import { llm } from '@livekit/agents';
 
 describe('speakable replies', () => {
   it('drops roleplay actions between asterisks and keeps the words', () => {
@@ -105,6 +107,48 @@ describe('a call turn', () => {
     expect(finished).toBe(true);
     expect(metrics.toRecord().nomi_p50_ms).toBeGreaterThanOrEqual(90);
   });
+
+  it('never sends words to Nomi when the caller goes on talking within the settle window', async () => {
+    const metrics = new CallMetrics();
+    const sent: string[] = [];
+    let marked = 0;
+    const stream = answerTurn('Hello, can you hear me?', {
+      reply: async text => { sent.push(text); return 'Yes.'; }, thinkingCueMs: 0, flush: FLUSH, metrics, settleMs: 50, onSend: () => { marked += 1; },
+    });
+    await stream.getReader().cancel();
+    await later(100, undefined);
+    expect(sent).toEqual([]);
+    expect(marked).toBe(0);
+    expect(metrics.toRecord()).toMatchObject({ turns: 0, held_turns: 1 });
+  });
+
+  it('sends once after the settle window and marks the words sent', async () => {
+    const metrics = new CallMetrics();
+    const sent: string[] = [];
+    let marked = 0;
+    const out = await collect(answerTurn('hi', {
+      reply: async text => { sent.push(text); return 'Hey.'; }, thinkingCueMs: 0, flush: FLUSH, metrics, settleMs: 30, onSend: () => { marked += 1; },
+    }));
+    expect(out).toEqual(['Hey.']);
+    expect(sent).toEqual(['hi']);
+    expect(marked).toBe(1);
+    expect(metrics.toRecord()).toMatchObject({ turns: 1, held_turns: 0 });
+  });
+});
+
+describe('caller words for the next Nomi message', () => {
+  it('joins every caller message after the last one that reached Nomi, oldest first', () => {
+    const ctx = llm.ChatContext.empty();
+    const first = ctx.addMessage({ role: 'user', content: 'My cat is Pepper.' });
+    ctx.addMessage({ role: 'assistant', content: 'Cute!' });
+    ctx.addMessage({ role: 'user', content: 'Hello, can you hear me?' });
+    ctx.addMessage({ role: 'user', content: 'I would like to hear about your day.' });
+    const pending = unsentUserTurn(ctx, new Set([first.id]));
+    expect(pending?.text).toBe('Hello, can you hear me? I would like to hear about your day.');
+    expect(pending?.ids).toHaveLength(2);
+    expect(unsentUserTurn(ctx, new Set([first.id, ...pending!.ids]))).toBeUndefined();
+    expect(unsentUserTurn(ctx, new Set())?.text).toBe('My cat is Pepper. Hello, can you hear me? I would like to hear about your day.');
+  });
 });
 
 describe('call metrics', () => {
@@ -115,7 +159,7 @@ describe('call metrics', () => {
     metrics.addNomi(4000);
     metrics.greetingMs = 812.6;
     expect(metrics.toRecord()).toEqual({
-      turns: 3, interruptions: 0, thinking_cues: 0, nomi_errors: 0, first_audio_p50_ms: 1200, first_audio_max_ms: 3000,
+      turns: 3, interruptions: 0, thinking_cues: 0, nomi_errors: 0, held_turns: 0, first_audio_p50_ms: 1200, first_audio_max_ms: 3000,
       nomi_p50_ms: 4000, nomi_max_ms: 4000, greeting_ms: 813,
     });
     expect(percentile([5, 1, 3, 2, 4], 50)).toBe(3);
