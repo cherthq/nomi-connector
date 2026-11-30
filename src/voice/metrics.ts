@@ -7,6 +7,8 @@ export class CallMetrics {
   /** Turns cut short before their words went to Nomi; those words went with the next turn. */
   heldTurns = 0;
   greetingMs: number | undefined;
+  /** Whether the greeting played from audio made while the call was prepared (true) or was made live (false). */
+  greetingPrepared: boolean | undefined;
   private readonly firstAudio: number[] = [];
   private readonly nomi: number[] = [];
 
@@ -33,6 +35,7 @@ export class CallMetrics {
       out.nomi_max_ms = Math.round(Math.max(...this.nomi));
     }
     if (this.greetingMs !== undefined) out.greeting_ms = Math.round(this.greetingMs);
+    if (this.greetingPrepared !== undefined) out.greeting_prepared = this.greetingPrepared ? 1 : 0;
     return out;
   }
 }

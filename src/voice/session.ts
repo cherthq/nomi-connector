@@ -5,6 +5,7 @@ import { Room, RoomEvent, type RemoteParticipant } from '@livekit/rtc-node';
 import type { ReadableStream } from 'node:stream/web';
 import type { Logger } from '../log.js';
 import { CallMetrics } from './metrics.js';
+import { PreparedSpeech } from './prepared.js';
 import { StreamingSpeech, openaiSpeechTransport, type SpeechTransport } from './tts.js';
 import { answerTurn } from './turn.js';
 
@@ -25,7 +26,7 @@ export interface VoiceCallSpec {
   agentToken: string;
   /** The line bridge's identity in the room: its audio is the caller, and its leaving ends the call. */
   bridgeIdentity: string;
-  /** Said once on `greet()`. */
+  /** Said once on `greet()`. Its audio is made at once, so it is ready by then. */
   greeting: string;
   /** Sends one caller turn to Nomi and returns its reply; throws a NomiError when there is none. */
   reply(text: string): Promise<string>;
@@ -145,6 +146,11 @@ export function unsentUserTurn(chatCtx: llm.ChatContext, sent: ReadonlySet<strin
 export const TURN_SETTLE_MS = 350;
 
 const CLOSE_TIMEOUT_MS = 3000;
+/**
+ * The prepared greeting is given up when no audio of it arrived this long after the call started, and the greeting is
+ * then said live. The line ends a call that hears nothing within 10 seconds of `bridge_ready`.
+ */
+const GREETING_FIRST_FRAME_MS = 4000;
 
 class LiveKitVoiceCall implements VoiceCall {
   readonly joined: Promise<void>;
@@ -162,11 +168,16 @@ class LiveKitVoiceCall implements VoiceCall {
   private turnEndedAt: number | undefined;
   private greetAskedAt: number | undefined;
   private greeted = false;
+  private readonly speech: StreamingSpeech;
+  private readonly greetingAudio: PreparedSpeech;
 
   constructor(
-    private readonly spec: VoiceCallSpec, private readonly settings: VoiceSettings, private readonly speech: SpeechTransport,
+    private readonly spec: VoiceCallSpec, private readonly settings: VoiceSettings, transport: SpeechTransport,
     private readonly log: Logger,
   ) {
+    this.speech = new StreamingSpeech({ transport, model: settings.ttsModel, voice: settings.ttsVoice });
+    // Made while the call is prepared and the bridge connects, so it plays at once on `bridge_ready`.
+    this.greetingAudio = new PreparedSpeech(this.speech.synthesize(spec.greeting), { firstFrameMs: GREETING_FIRST_FRAME_MS });
     this.ended = new Promise(resolve => { this.resolveEnded = resolve; });
     this.joined = this.join();
     this.joined.then(
@@ -196,6 +207,7 @@ class LiveKitVoiceCall implements VoiceCall {
     if (this.closing) return this.closing;
     this.finished = true;
     this.resolveEnded(reason);
+    this.greetingAudio.close();
     this.closing = (async () => {
       const session = this.session;
       if (session) await withTimeout(session.close(), CLOSE_TIMEOUT_MS).catch(() => undefined);
@@ -227,7 +239,7 @@ class LiveKitVoiceCall implements VoiceCall {
     const session = new voice.AgentSession({
       vad,
       stt: new openai.STT({ apiKey: this.settings.openaiApiKey, model: this.settings.sttModel, language: 'en', useRealtime: this.settings.sttStreaming === true }),
-      tts: new StreamingSpeech({ transport: this.speech, model: this.settings.ttsModel, voice: this.settings.ttsVoice }),
+      tts: this.speech,
       llm: new NomiTurnModel(),
       turnHandling: {
         // Voice activity alone decides a turn: no cloud turn detector. The wait after speech is longer than usual
@@ -273,8 +285,25 @@ class LiveKitVoiceCall implements VoiceCall {
   private sayGreeting(): void {
     if (this.greeted || !this.session || this.finished) return;
     this.greeted = true;
+    if (!this.greetingAudio.usable) return this.sayGreetingLive();
+    this.stats.greetingPrepared = true;
+    const audio = this.greetingAudio.stream(() => {
+      // Its making failed before a frame played: the greeting is made again, live.
+      this.stats.greetingPrepared = false;
+      this.sayGreetingLive();
+    });
+    this.speakGreeting(audio);
+  }
+
+  private sayGreetingLive(): void {
+    this.stats.greetingPrepared = false;
+    this.speakGreeting(undefined);
+  }
+
+  private speakGreeting(audio: ReturnType<PreparedSpeech['stream']> | undefined): void {
+    if (!this.session || this.finished) return;
     try {
-      this.session.say(this.spec.greeting, { allowInterruptions: true, addToChatCtx: false });
+      this.session.say(this.spec.greeting, { ...(audio ? { audio } : {}), allowInterruptions: true, addToChatCtx: false });
     } catch {
       this.log.warn('voice_greeting_failed', { call_id: this.spec.callId });
     }

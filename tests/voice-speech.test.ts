@@ -1,6 +1,9 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import type { ReadableStream } from 'node:stream/web';
+import { AudioFrame } from '@livekit/rtc-node';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { PreparedSpeech, type SpeechSource } from '../src/voice/prepared.js';
 import { quietVoiceLogs } from '../src/voice/session.js';
 import { SPEECH_SAMPLE_RATE, StreamingSpeech, openaiSpeechTransport, type SpeechRequest, type SpeechResponse, type SpeechTransport } from '../src/voice/tts.js';
 
@@ -143,5 +146,98 @@ describe('the OpenAI speech request', () => {
     expect(seen).toHaveLength(2);
     expect(seen[0]).toMatchObject({ auth: 'Bearer test-key', body: { model: 'gpt-4o-mini-tts', voice: 'coral', input: 'One.', response_format: 'pcm' } });
     expect(seen[1]!.socket).toBe(seen[0]!.socket);
+  });
+});
+
+/** A synthesis in memory: frames are handed out as the test releases them. */
+class FakeSource implements SpeechSource {
+  error: Error | undefined;
+  closed = false;
+  private readonly queue: Array<AudioFrame | 'end' | Error> = [];
+  private wake: (() => void) | undefined;
+
+  push(...items: Array<AudioFrame | 'end' | Error>): void {
+    this.queue.push(...items);
+    this.wake?.();
+  }
+
+  close(): void {
+    this.closed = true;
+    this.push('end');
+  }
+
+  async *[Symbol.asyncIterator](): AsyncGenerator<{ frame: AudioFrame }> {
+    for (;;) {
+      const item = this.queue.shift();
+      if (item === undefined) { await new Promise<void>(resolve => { this.wake = resolve; }); continue; }
+      if (item === 'end') return;
+      if (item instanceof Error) { this.error = item; return; }
+      yield { frame: item };
+    }
+  }
+}
+
+const tone = (n: number) => new AudioFrame(new Int16Array(480).fill(n), SPEECH_SAMPLE_RATE, 1, 480);
+
+async function read(stream: ReadableStream<AudioFrame>): Promise<number[]> {
+  const out: number[] = [];
+  for await (const frame of stream) out.push(frame.data[0]!);
+  return out;
+}
+
+describe('speech prepared ahead', () => {
+  it('plays audio that is ready from memory', async () => {
+    const source = new FakeSource();
+    const prepared = new PreparedSpeech(source, { firstFrameMs: 1000 });
+    source.push(tone(1), tone(2), tone(3), 'end');
+    await later(5);
+    expect(prepared.ready).toBe(true);
+    expect(await read(prepared.stream(() => { throw new Error('not expected'); }))).toEqual([1, 2, 3]);
+  });
+
+  it('plays what has arrived at once and the rest as it comes', async () => {
+    const source = new FakeSource();
+    const prepared = new PreparedSpeech(source, { firstFrameMs: 1000 });
+    source.push(tone(1));
+    const reader = prepared.stream(() => {}).getReader();
+    expect((await reader.read()).value!.data[0]).toBe(1);
+    const next = reader.read();
+    source.push(tone(2), 'end');
+    expect((await next).value!.data[0]).toBe(2);
+    expect((await reader.read()).done).toBe(true);
+  });
+
+  it('asks for the live line when the making fails before a frame was played', async () => {
+    const source = new FakeSource();
+    const prepared = new PreparedSpeech(source, { firstFrameMs: 1000 });
+    let live = 0;
+    const played = read(prepared.stream(() => { live += 1; }));
+    source.push(new Error('refused'));
+    expect(await played).toEqual([]);
+    expect(live).toBe(1);
+    expect(prepared.usable).toBe(false);
+  });
+
+  it('gives up when no audio arrives in time', async () => {
+    const source = new FakeSource();
+    const prepared = new PreparedSpeech(source, { firstFrameMs: 30 });
+    await later(60);
+    expect(source.closed).toBe(true);
+    expect(prepared.usable).toBe(false);
+  });
+
+  it('is not usable when the making broke part way, so a clipped line is never started', async () => {
+    const source = new FakeSource();
+    const prepared = new PreparedSpeech(source, { firstFrameMs: 1000 });
+    source.push(tone(1), new Error('stalled'));
+    await later(5);
+    expect(prepared.usable).toBe(false);
+  });
+
+  it('stops a making still in progress when closed', async () => {
+    const source = new FakeSource();
+    const prepared = new PreparedSpeech(source, { firstFrameMs: 1000 });
+    prepared.close();
+    expect(source.closed).toBe(true);
   });
 });

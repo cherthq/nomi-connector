@@ -158,10 +158,13 @@ describe('call metrics', () => {
     for (const ms of [900.4, 1200, 3000]) metrics.addFirstAudio(ms);
     metrics.addNomi(4000);
     metrics.greetingMs = 812.6;
+    metrics.greetingPrepared = true;
     expect(metrics.toRecord()).toEqual({
       turns: 3, interruptions: 0, thinking_cues: 0, nomi_errors: 0, held_turns: 0, first_audio_p50_ms: 1200, first_audio_max_ms: 3000,
-      nomi_p50_ms: 4000, nomi_max_ms: 4000, greeting_ms: 813,
+      nomi_p50_ms: 4000, nomi_max_ms: 4000, greeting_ms: 813, greeting_prepared: 1,
     });
+    metrics.greetingPrepared = false;
+    expect(metrics.toRecord().greeting_prepared).toBe(0);
     expect(percentile([5, 1, 3, 2, 4], 50)).toBe(3);
   });
 });
