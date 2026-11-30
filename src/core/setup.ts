@@ -1099,12 +1099,12 @@ export class SetupService {
       }
       const session = await store.findSetupSessionByPairing(digest);
       if (!session || session.bindingId !== bindingId || !session.pairingExpiresAt || session.pairingExpiresAt.getTime() <= this.now()) {
-        codes.delete(digest);
+        this.armed.get(bindingId)?.delete(digest);
         log.info('setup_confirm_refused', { binding_id: bindingId, message_id: message.id, reason: 'expired' });
         return false;
       }
       await store.updateSetupSession(session.id, { pairingDigest: null, pairingExpiresAt: null, phoneVerifiedAt: new Date(this.now()) });
-      codes.delete(digest);
+      this.armed.get(bindingId)?.delete(digest);
       this.confirmedTexts.set(seen, true);
       log.info('setup_phone_confirmed', { binding_id: bindingId, session_id: session.id, message_id: message.id });
       return true;
