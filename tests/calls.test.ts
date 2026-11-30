@@ -203,7 +203,9 @@ describe('line holder', () => {
     const now = Date.now();
     // A 1.5 s preparation window: long enough that a busy test machine's event loop cannot make the decline late, short
     // enough that waiting for an agent that never joins stays quick.
-    const call = offer(live, { deadline_at: now + 2500, prepare_deadline_at: now + 1500, remaining_ms: 2500 });
+    // remaining_ms stays under the window: the offer stamps its own sent_at a moment after `now`, and a remaining time
+    // longer than deadline minus sent_at is an invalid deadline, which the holder rightly declines as such.
+    const call = offer(live, { deadline_at: now + 2500, prepare_deadline_at: now + 1500, remaining_ms: 2000 });
     relay.send(socket, call);
     const decision = await relay.frame(socket, f => f.type === 'call.decision');
     expect(decision).toMatchObject({ action: 'decline', reason: 'preparation_failed' });
@@ -218,7 +220,7 @@ describe('line holder', () => {
     const { socket, live } = await connected();
     h.rooms.createDelayMs = 900;
     const now = Date.now();
-    const call = offer(live, { deadline_at: now + 1600, prepare_deadline_at: now + 600, remaining_ms: 1600 });
+    const call = offer(live, { deadline_at: now + 1600, prepare_deadline_at: now + 600, remaining_ms: 1400 });
     relay.send(socket, call);
     expect(await relay.frame(socket, f => f.type === 'call.decision')).toMatchObject({ reason: 'preparation_failed' });
     await eventually(() => h.rooms.deleted.includes(`nomi-${call.call_id.toLowerCase()}`));
