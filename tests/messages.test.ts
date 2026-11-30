@@ -1,0 +1,274 @@
+import { describe, expect, it } from 'vitest';
+import { randomBytes } from 'node:crypto';
+import { ChertError, type ChertControl, type SharedMessage } from '../src/chert/control.js';
+import { Companions } from '../src/core/companion.js';
+import { MessageLoop, recoverInterrupted, MAX_QUEUE_AGE_MS, type MessageLoopDeps } from '../src/core/messages.js';
+import { Secrets } from '../src/core/secrets.js';
+import { createLogger } from '../src/log.js';
+import { NomiError, type NomiClient } from '../src/nomi/client.js';
+import { Sealer } from '../src/seal.js';
+import { MemoryStore } from '../src/store/memory.js';
+import type { Binding } from '../src/store/types.js';
+
+const PHONE = '+15551234567';
+const PROJECT = '11111111-1111-4111-8111-111111111111';
+const LINE = '22222222-2222-4222-8222-222222222222';
+const T0 = Date.parse('2026-11-30T10:00:00Z');
+
+interface Sent { recipient: string; text: string; key: string }
+
+function harness(options: { chat?: (text: string) => Promise<string>; send?: (sent: Sent) => Promise<{ id: string; state: string }> } = {}) {
+  const store = new MemoryStore();
+  const sealer = new Sealer(new Map([[1, randomBytes(32)]]));
+  const secrets = new Secrets(store, sealer);
+  const companions = new Companions();
+  const logs: string[] = [];
+  let now = T0;
+  let list: SharedMessage[] = [];
+  const sent: Sent[] = [];
+  const asked: string[] = [];
+  const changed: string[] = [];
+  const paired: string[] = [];
+  const control = {
+    async listSharedMessages() { return list; },
+    async sendSharedMessage(_key: string, _project: string, input: { lineId: string; recipient: string; text: string }, key: string) {
+      const entry = { recipient: input.recipient, text: input.text, key };
+      if (options.send) return options.send(entry).then(r => { sent.push(entry); return r; });
+      sent.push(entry);
+      return { id: `out-${sent.length}`, state: 'pending' };
+    },
+  } as unknown as ChertControl;
+  const nomi = {
+    async chat(_id: string, text: string) {
+      asked.push(text);
+      const reply = options.chat ? await options.chat(text) : `reply to ${text}`;
+      return { sentMessage: { uuid: 's', text, sent: '' }, replyMessage: { uuid: 'r', text: reply, sent: '' } };
+    },
+  } as unknown as NomiClient;
+  const deps: MessageLoopDeps = {
+    store, secrets, control, companions, log: createLogger(line => logs.push(line)),
+    nomiFor: async () => ({ client: nomi, nomiId: 'nomi-1', nomiName: 'Mia' }),
+    tryPair: async (_id, message) => { paired.push(message.text ?? ''); return message.text === 'PAIR42'; },
+    bindingChanged: id => changed.push(id),
+    now: () => now,
+    publicOrigin: 'https://nomi.example',
+  };
+  async function readyBinding(state: Binding['state'] = 'ready'): Promise<Binding> {
+    const binding = await store.createBinding();
+    await secrets.set(binding.id, 'chert_api_key', 'ftk_' + 'a'.repeat(64));
+    await secrets.set(binding.id, 'owner_phone', PHONE);
+    return store.updateBinding(binding.id, {
+      state, chertProjectId: PROJECT, chertLineId: LINE, ownerLast4: '4567', nomiId: 'nomi-1', nomiName: 'Mia',
+      messagesSince: new Date(T0 - 60_000),
+    });
+  }
+  const inbound = (id: string, text: string | null, atMs: number, extra: Partial<SharedMessage> = {}): SharedMessage => ({
+    id, line_id: LINE, direction: 'inbound', state: 'received', masked_recipient: '•••4567', text, created_at: new Date(atMs).toISOString(), ...extra,
+  });
+  return {
+    store, secrets, companions, deps, logs, sent, asked, changed, paired, readyBinding, inbound,
+    setList(items: SharedMessage[]) { list = items; },
+    advance(ms: number) { now += ms; },
+  };
+}
+
+describe('iMessage loop', () => {
+  it('answers one text with one Nomi turn and one reply, keyed by the inbound id', async () => {
+    const h = harness();
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'I adopted a cat named Pepper', T0)]);
+    const loop = new MessageLoop(h.deps, binding);
+    await loop.pollOnce();
+    expect(h.asked).toEqual(['I adopted a cat named Pepper']);
+    expect(h.sent).toEqual([{ recipient: PHONE, text: 'reply to I adopted a cat named Pepper', key: `nomi-reply-${binding.id}-m1` }]);
+    const row = await h.store.getInbound(binding.id, 'm1');
+    expect(row).toMatchObject({ state: 'replied', textSealed: null, replySealed: null, replyChertId: 'out-1' });
+  });
+
+  it('never sends the same text to Nomi twice when Chert lists it again', async () => {
+    const h = harness();
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'hello', T0)]);
+    const loop = new MessageLoop(h.deps, binding);
+    await loop.pollOnce();
+    await loop.pollOnce();
+    await new MessageLoop(h.deps, binding).pollOnce();
+    expect(h.asked).toHaveLength(1);
+    expect(h.sent).toHaveLength(1);
+  });
+
+  it('ignores history, outbound texts, other phones and other lines', async () => {
+    const h = harness();
+    const binding = await h.readyBinding();
+    h.setList([
+      h.inbound('old', 'before setup', T0 - 120_000),
+      h.inbound('out', 'from the line', T0, { direction: 'outbound' }),
+      h.inbound('other', 'someone else', T0, { masked_recipient: '•••9999' }),
+      h.inbound('line', 'other line', T0, { line_id: '33333333-3333-4333-8333-333333333333' }),
+    ]);
+    await new MessageLoop(h.deps, binding).pollOnce();
+    expect(h.asked).toEqual([]);
+  });
+
+  it('answers in Chert order although the list is newest first', async () => {
+    const h = harness();
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('c', 'third', T0 + 3000), h.inbound('a', 'first', T0 + 1000), h.inbound('b', 'second', T0 + 2000)]);
+    await new MessageLoop(h.deps, binding).pollOnce();
+    expect(h.asked).toEqual(['first', 'second', 'third']);
+    expect(h.sent.map(s => s.text)).toEqual(['reply to first', 'reply to second', 'reply to third']);
+  });
+
+  it('waits when Nomi is busy, keeps order, and retries the same text once Nomi is free', async () => {
+    let busy = true;
+    const h = harness({ chat: async text => { if (busy && text === 'one') throw new NomiError('busy', 'NomiStillResponding', 400); return `r:${text}`; } });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'one', T0), h.inbound('m2', 'two', T0 + 10)]);
+    const loop = new MessageLoop(h.deps, binding);
+    await loop.pollOnce();
+    expect(h.asked).toEqual(['one']);
+    expect((await h.store.getInbound(binding.id, 'm1'))?.state).toBe('queued');
+    expect((await h.store.getInbound(binding.id, 'm2'))?.state).toBe('queued');
+    busy = false;
+    h.advance(3_000);
+    await loop.drain();
+    loop.stop();
+    expect(h.asked).toEqual(['one', 'one', 'two']);
+    expect(h.sent.map(s => s.text)).toEqual(['r:one', 'r:two']);
+  });
+
+  it('marks a lost Nomi answer uncertain, tells the person once, and never resends it', async () => {
+    const h = harness({ chat: async () => { throw new NomiError('uncertain', 'NoAnswer', undefined); } });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'did you get this', T0)]);
+    const loop = new MessageLoop(h.deps, binding);
+    await loop.pollOnce();
+    await loop.pollOnce();
+    await loop.drain();
+    expect(h.asked).toHaveLength(1);
+    expect((await h.store.getInbound(binding.id, 'm1'))).toMatchObject({ state: 'nomi_uncertain', textSealed: null });
+    expect(h.sent).toHaveLength(1);
+    expect(h.sent[0]!.text).toMatch(/^Chert: Mia did not answer in time/);
+    expect(h.sent[0]!.key).toBe(`nomi-notice-${binding.id}-m1`);
+  });
+
+  it('after a restart mid-request, treats the text as possibly taken and never sends it again', async () => {
+    const h = harness();
+    const binding = await h.readyBinding();
+    await h.store.insertInbound({
+      bindingId: binding.id, chertMessageId: 'm1', chertCreatedAt: new Date(T0), state: 'nomi_pending',
+      textSealed: h.secrets.sealBody(binding.id, 'm1', 'text', 'mid flight'), replySealed: null, replyChertId: null, replyChertState: null,
+      outcome: null, attempts: 1, notBefore: null,
+    });
+    expect(await recoverInterrupted(h.store, h.deps.log)).toBe(1);
+    h.setList([h.inbound('m1', 'mid flight', T0)]);
+    await new MessageLoop(h.deps, binding).pollOnce();
+    expect(h.asked).toEqual([]);
+    expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ state: 'nomi_uncertain', outcome: 'interrupted', textSealed: null });
+  });
+
+  it('retries a lost reply with the same idempotency key and asks Nomi only once', async () => {
+    let failures = 2;
+    const keys: string[] = [];
+    const h = harness({ send: async sent => { keys.push(sent.key); if (failures-- > 0) throw new ChertError('server', 502, undefined); return { id: 'out', state: 'sent' }; } });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'hi', T0)]);
+    const loop = new MessageLoop(h.deps, binding);
+    await loop.pollOnce();
+    h.advance(2_000); await loop.drain();
+    h.advance(4_000); await loop.drain();
+    loop.stop();
+    expect(h.asked).toHaveLength(1);
+    expect(new Set(keys)).toEqual(new Set([`nomi-reply-${binding.id}-m1`]));
+    expect(keys).toHaveLength(3);
+    expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ state: 'replied', replyChertState: 'sent' });
+  });
+
+  it('holds texts during a call and answers them in order when the call ends', async () => {
+    const h = harness();
+    const binding = await h.readyBinding();
+    const companion = h.companions.get(binding.id);
+    expect(companion.beginCall('call-1')).toBe(true);
+    h.setList([h.inbound('m1', 'texted during the call', T0), h.inbound('m2', 'and another', T0 + 1)]);
+    const loop = new MessageLoop(h.deps, binding);
+    await loop.pollOnce();
+    expect(h.asked).toEqual([]);
+    companion.endCall('call-1');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(h.asked).toEqual(['texted during the call', 'and another']);
+    loop.stop();
+  });
+
+  it('stops for a revoked Nomi key, keeps the text, and answers it after reconnection', async () => {
+    let revoked = true;
+    const h = harness({ chat: async text => { if (revoked) throw new NomiError('unauthorized', 'Unauthorized', 401); return `r:${text}`; } });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'still there?', T0)]);
+    const loop = new MessageLoop(h.deps, binding);
+    await loop.pollOnce();
+    expect(await h.store.getBinding(binding.id)).toMatchObject({ state: 'needs_attention', reason: 'nomi_key_invalid' });
+    expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ state: 'queued' });
+    expect(h.changed).toContain(binding.id);
+    expect(h.sent).toHaveLength(1);
+    expect(h.sent[0]!.text).toMatch(/Reconnect Nomi at https:\/\/nomi\.example/);
+    revoked = false;
+    await h.store.updateBinding(binding.id, { state: 'ready', reason: null });
+    await loop.drain();
+    expect(h.sent.map(s => s.text)).toContain('r:still there?');
+  });
+
+  it('reports a daily limit and a too-long text without retrying', async () => {
+    const h = harness({ chat: async text => { throw new NomiError(text === 'a' ? 'quota_exhausted' : 'too_long', undefined, 400); } });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'a', T0), h.inbound('m2', 'b', T0 + 1)]);
+    await new MessageLoop(h.deps, binding).pollOnce();
+    expect(h.asked).toEqual(['a', 'b']);
+    expect((await h.store.getInbound(binding.id, 'm1'))?.outcome).toBe('nomi_quota');
+    expect((await h.store.getInbound(binding.id, 'm2'))?.outcome).toBe('too_long');
+    expect(h.sent.map(s => s.text)).toEqual([
+      expect.stringMatching(/today's message limit/), expect.stringMatching(/too long for Nomi/),
+    ]);
+  });
+
+  it('skips photos with a note, and expires texts that waited too long', async () => {
+    const h = harness();
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('photo', null, T0, { attachments: [{ id: 'x' }] })]);
+    const loop = new MessageLoop(h.deps, binding);
+    await loop.pollOnce();
+    expect((await h.store.getInbound(binding.id, 'photo'))?.state).toBe('skipped');
+    expect(h.sent[0]!.text).toMatch(/Only text reaches Mia/);
+    h.setList([h.inbound('late', 'hello?', T0 + 5)]);
+    h.companions.get(binding.id).beginCall('c');
+    await loop.pollOnce();
+    h.advance(MAX_QUEUE_AGE_MS + 10);
+    h.companions.get(binding.id).endCall('c');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    loop.stop();
+    expect((await h.store.getInbound(binding.id, 'late'))?.state).toBe('expired');
+    expect(h.asked).toEqual([]);
+  });
+
+  it('offers texts to pairing while the binding is in setup, and journals nothing', async () => {
+    const h = harness();
+    const binding = await h.readyBinding('setup');
+    h.setList([h.inbound('p0', 'hello', T0), h.inbound('p1', 'PAIR42', T0 + 1)]);
+    await new MessageLoop(h.deps, binding).pollOnce();
+    expect(h.paired).toEqual(['hello', 'PAIR42']);
+    expect(h.changed).toEqual([binding.id]);
+    expect(h.asked).toEqual([]);
+    expect(await h.store.getInbound(binding.id, 'p1')).toBeUndefined();
+  });
+
+  it('writes no credential, phone number or message text to the log', async () => {
+    const h = harness();
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'secret words', T0)]);
+    await new MessageLoop(h.deps, binding).pollOnce();
+    const all = h.logs.join('\n');
+    expect(all).not.toMatch(/ftu_|ftc_|ftk_|eyJ|sk-/);
+    expect(all).not.toContain(PHONE);
+    expect(all).not.toContain('secret words');
+    expect(all).not.toContain('reply to');
+  });
+});

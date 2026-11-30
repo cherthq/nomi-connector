@@ -1,0 +1,43 @@
+/** Counts and timings of one call. Numbers only: a call record never holds a word of the conversation. */
+export class CallMetrics {
+  turns = 0;
+  interruptions = 0;
+  thinkingCues = 0;
+  nomiErrors = 0;
+  greetingMs: number | undefined;
+  private readonly firstAudio: number[] = [];
+  private readonly nomi: number[] = [];
+
+  /** From the end of the caller's speech to the first audio of the answer (a thinking cue counts). */
+  addFirstAudio(ms: number): void {
+    if (Number.isFinite(ms) && ms >= 0) this.firstAudio.push(ms);
+  }
+
+  addNomi(ms: number): void {
+    if (Number.isFinite(ms) && ms >= 0) this.nomi.push(ms);
+  }
+
+  toRecord(): Record<string, number> {
+    const out: Record<string, number> = {
+      turns: this.turns, interruptions: this.interruptions, thinking_cues: this.thinkingCues, nomi_errors: this.nomiErrors,
+    };
+    if (this.firstAudio.length) {
+      out.first_audio_p50_ms = Math.round(percentile(this.firstAudio, 50));
+      out.first_audio_max_ms = Math.round(Math.max(...this.firstAudio));
+    }
+    if (this.nomi.length) {
+      out.nomi_p50_ms = Math.round(percentile(this.nomi, 50));
+      out.nomi_max_ms = Math.round(Math.max(...this.nomi));
+    }
+    if (this.greetingMs !== undefined) out.greeting_ms = Math.round(this.greetingMs);
+    return out;
+  }
+}
+
+/** Nearest-rank percentile. */
+export function percentile(values: number[], p: number): number {
+  if (!values.length) return Number.NaN;
+  const sorted = [...values].sort((a, b) => a - b);
+  const rank = Math.max(1, Math.ceil((p / 100) * sorted.length));
+  return sorted[rank - 1]!;
+}

@@ -1,0 +1,332 @@
+import { ChertError, last4, type ChertControl, type SharedMessage } from '../chert/control.js';
+import type { Logger } from '../log.js';
+import { NomiError, type NomiClient } from '../nomi/client.js';
+import type { Binding, InboundMessage, Store } from '../store/types.js';
+import type { Companions } from './companion.js';
+import type { Secrets } from './secrets.js';
+
+/**
+ * The iMessage loop of one binding. On Shared and trial lines Chert has no webhook: the connector reads the project's
+ * newest 50 messages and acts on each new inbound text from the owner phone.
+ *
+ * Exactly-once toward Nomi is the point of the journal. A text is recorded `queued` when first seen, moved to
+ * `nomi_pending` before the request leaves, and to `reply_pending` with the reply sealed once Nomi answers. A process
+ * that stops in `nomi_pending` cannot know whether Nomi took the message, so on start that row becomes `nomi_uncertain`
+ * and is never sent again. The reply is sent with an idempotency key derived from the inbound message, so resending it
+ * after a lost answer cannot send it twice.
+ */
+
+export interface NomiHandle {
+  client: NomiClient;
+  nomiId: string;
+  nomiName: string;
+}
+
+export interface MessageLoopDeps {
+  store: Store;
+  secrets: Secrets;
+  control: ChertControl;
+  companions: Companions;
+  log: Logger;
+  /** The binding's Nomi, or undefined when its key or choice is missing. */
+  nomiFor(binding: Binding): Promise<NomiHandle | undefined>;
+  /** Setup's pairing check for a binding still in setup. True when the text paired the phone. */
+  tryPair(bindingId: string, message: { id: string; text: string | null; maskedRecipient: string | null; createdAt: Date }): Promise<boolean>;
+  /** Tells the supervisor a binding changed state. */
+  bindingChanged(bindingId: string): void;
+  now?: () => number;
+  /** The connector's own address, for notices that ask the person to reconnect. */
+  publicOrigin: string;
+}
+
+/** Texts older than this when their turn comes are not passed to Nomi: the conversation has moved on. */
+export const MAX_QUEUE_AGE_MS = 30 * 60_000;
+/** Busy and rate-limit retries before giving up on one text. */
+export const MAX_NOMI_ATTEMPTS = 12;
+/** Send retries with the same key before a reply's fate is reported unknown. */
+export const MAX_REPLY_ATTEMPTS = 6;
+
+const backoff = (attempt: number, base: number, cap: number) => Math.min(cap, base * 2 ** Math.max(0, attempt - 1));
+
+export class MessageLoop {
+  private polling = false;
+  private draining = false;
+  private wake: ReturnType<typeof setTimeout> | undefined;
+  private stopped = false;
+  /** Ids already offered to pairing while the binding is in setup; setup texts are not journaled. */
+  private readonly seenInSetup = new Set<string>();
+  private readonly unsubscribe: () => void;
+
+  constructor(private readonly deps: MessageLoopDeps, private binding: Binding) {
+    this.unsubscribe = deps.companions.get(binding.id).onCallEnded(() => void this.drain());
+  }
+
+  private now(): number {
+    return this.deps.now ? this.deps.now() : Date.now();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    clearTimeout(this.wake);
+    this.unsubscribe();
+  }
+
+  /** Reads Chert's message list once, journals new owner texts, then answers what is due. */
+  async pollOnce(): Promise<void> {
+    if (this.polling || this.stopped) return;
+    this.polling = true;
+    try {
+      const binding = await this.deps.store.getBinding(this.binding.id);
+      if (!binding || !['setup', 'ready'].includes(binding.state)) return;
+      this.binding = binding;
+      const apiKey = await this.deps.secrets.get(binding.id, 'chert_api_key');
+      if (!apiKey || !binding.chertProjectId || !binding.ownerLast4) return;
+      let items: SharedMessage[];
+      try {
+        items = await this.deps.control.listSharedMessages(apiKey, binding.chertProjectId);
+      } catch (error) {
+        await this.onChertFailure(error, 'poll');
+        return;
+      }
+      const fresh = items
+        .filter(m => m.direction === 'inbound')
+        .filter(m => !binding.chertLineId || !m.line_id || m.line_id === binding.chertLineId)
+        .filter(m => m.masked_recipient && last4(m.masked_recipient) === binding.ownerLast4)
+        .map(m => ({ ...m, at: new Date(m.created_at) }))
+        .filter(m => !Number.isNaN(m.at.getTime()))
+        .sort((a, b) => a.at.getTime() - b.at.getTime() || a.id.localeCompare(b.id));
+      if (binding.state === 'setup') {
+        for (const m of fresh) {
+          if (this.seenInSetup.has(m.id)) continue;
+          this.seenInSetup.add(m.id);
+          if (await this.deps.tryPair(binding.id, { id: m.id, text: m.text ?? null, maskedRecipient: m.masked_recipient ?? null, createdAt: m.at })) {
+            this.deps.bindingChanged(binding.id);
+            return;
+          }
+        }
+        return;
+      }
+      const since = binding.messagesSince?.getTime() ?? Number.POSITIVE_INFINITY;
+      let added = 0;
+      for (const m of fresh) {
+        if (m.at.getTime() <= since) continue;
+        const text = m.text?.trim() ? m.text : null;
+        const inserted = await this.deps.store.insertInbound({
+          bindingId: binding.id, chertMessageId: m.id, chertCreatedAt: m.at, state: 'queued',
+          textSealed: text === null ? null : this.deps.secrets.sealBody(binding.id, m.id, 'text', text),
+          replySealed: null, replyChertId: null, replyChertState: null, outcome: null, attempts: 0, notBefore: null,
+        });
+        if (inserted) added += 1;
+      }
+      if (added) this.deps.log.info('texts_received', { binding_id: binding.id, count: added });
+    } finally {
+      this.polling = false;
+    }
+    await this.drain();
+  }
+
+  /** Answers due texts in Chert order. Stops at the first one that must wait, so order is kept. */
+  async drain(): Promise<void> {
+    if (this.draining || this.stopped) return;
+    this.draining = true;
+    try {
+      for (;;) {
+        if (this.stopped) return;
+        const companion = this.deps.companions.get(this.binding.id);
+        const binding = await this.deps.store.getBinding(this.binding.id);
+        if (!binding || binding.state !== 'ready') return;
+        this.binding = binding;
+        // During a call, new texts wait for it to end; a reply Nomi already gave is still delivered.
+        const [next] = await this.deps.store.listInbound(binding.id, companion.activeCall ? ['reply_pending'] : ['queued', 'reply_pending'], 1);
+        if (!next) return;
+        const waitMs = next.notBefore ? next.notBefore.getTime() - this.now() : 0;
+        if (waitMs > 0) {
+          clearTimeout(this.wake);
+          this.wake = setTimeout(() => void this.drain(), Math.min(waitMs, 60_000));
+          this.wake.unref?.();
+          return;
+        }
+        const progressed = next.state === 'reply_pending'
+          ? await this.deliver(binding, next)
+          : await companion.run(() => this.answer(binding, next));
+        if (!progressed) return;
+      }
+    } finally {
+      this.draining = false;
+    }
+  }
+
+  /** Sends one queued text to Nomi. Returns false when the loop should stop for now. */
+  private async answer(binding: Binding, message: InboundMessage): Promise<boolean> {
+    const { store, secrets, log } = this.deps;
+    const id = { binding_id: binding.id, message_id: message.chertMessageId };
+    if (this.deps.companions.get(binding.id).activeCall) return false;
+    if (this.now() - message.chertCreatedAt.getTime() > MAX_QUEUE_AGE_MS) {
+      await store.transitionInbound(binding.id, message.chertMessageId, ['queued'], { state: 'expired', outcome: 'stale', textSealed: null });
+      log.warn('text_expired', id);
+      return true;
+    }
+    if (message.textSealed === null) {
+      await store.transitionInbound(binding.id, message.chertMessageId, ['queued'], { state: 'skipped', outcome: 'unsupported_content' });
+      await this.notice(binding, message.chertMessageId, `Only text reaches ${binding.nomiName ?? 'your Nomi'} for now. Photos, files and reactions are not passed on.`);
+      return true;
+    }
+    const nomi = await this.deps.nomiFor(binding);
+    if (!nomi) {
+      await this.needsAttention(binding, 'nomi_key_invalid');
+      return false;
+    }
+    const text = secrets.openBody(binding.id, message.chertMessageId, 'text', message.textSealed);
+    const pending = await store.transitionInbound(binding.id, message.chertMessageId, ['queued'],
+      { state: 'nomi_pending', attempts: message.attempts + 1, notBefore: null });
+    if (!pending) return true; // another writer moved it
+    const started = this.now();
+    try {
+      const result = await nomi.client.chat(nomi.nomiId, text);
+      await store.transitionInbound(binding.id, message.chertMessageId, ['nomi_pending'], {
+        state: 'reply_pending', textSealed: null, attempts: 0,
+        replySealed: secrets.sealBody(binding.id, message.chertMessageId, 'reply', result.replyMessage.text),
+      });
+      log.info('nomi_replied', { ...id, nomi_ms: this.now() - started });
+      return true;
+    } catch (error) {
+      if (!(error instanceof NomiError)) throw error;
+      return this.onNomiFailure(binding, message, pending.attempts, error, nomi.nomiName);
+    }
+  }
+
+  private async onNomiFailure(binding: Binding, message: InboundMessage, attempts: number, error: NomiError, name: string): Promise<boolean> {
+    const { store, log } = this.deps;
+    const ids = { binding_id: binding.id, message_id: message.chertMessageId, kind: error.kind, type: error.type };
+    const move = (patch: Parameters<Store['transitionInbound']>[3]) => store.transitionInbound(binding.id, message.chertMessageId, ['nomi_pending'], patch);
+    log.warn('nomi_failed', ids);
+    switch (error.kind) {
+      case 'busy':
+      case 'rate_limited': {
+        if (attempts >= MAX_NOMI_ATTEMPTS) {
+          await move({ state: 'failed', outcome: `nomi_${error.kind}`, textSealed: null });
+          await this.notice(binding, message.chertMessageId, `${name} stayed busy, so this text was not passed on. Send it again in a minute.`);
+          return true;
+        }
+        const wait = error.kind === 'busy' ? backoff(attempts, 3_000, 60_000) : backoff(attempts, 15_000, 300_000);
+        await move({ state: 'queued', notBefore: new Date(this.now() + wait) });
+        return true; // drain() sees notBefore and waits, keeping order
+      }
+      case 'quota_exhausted':
+        await move({ state: 'failed', outcome: 'nomi_quota', textSealed: null });
+        await this.notice(binding, message.chertMessageId, `${name} has reached today's message limit on your Nomi plan. Texts work again when it resets.`);
+        return true;
+      case 'too_long':
+        await move({ state: 'failed', outcome: 'too_long', textSealed: null });
+        await this.notice(binding, message.chertMessageId, `That text is too long for Nomi: 400 characters on a free Nomi plan, 800 with a subscription. Send it in shorter parts.`);
+        return true;
+      case 'unauthorized':
+      case 'not_found':
+        // Not taken by Nomi: the text stays queued and is answered once the person reconnects Nomi.
+        await move({ state: 'queued', attempts: Math.max(0, attempts - 1) });
+        await this.needsAttention(binding, error.kind === 'unauthorized' ? 'nomi_key_invalid' : 'nomi_missing', message.chertMessageId);
+        return false;
+      case 'no_reply':
+      case 'uncertain':
+        await move({ state: 'nomi_uncertain', outcome: error.kind, textSealed: null });
+        await this.notice(binding, message.chertMessageId, `${name} did not answer in time. Your text may have reached ${name}; any reply shows in the Nomi app.`);
+        return true;
+      default:
+        await move({ state: 'failed', outcome: 'nomi_rejected', textSealed: null });
+        await this.notice(binding, message.chertMessageId, `Nomi did not accept that text. Try again, or check the Nomi app.`);
+        return true;
+    }
+  }
+
+  /** Sends a reply that Nomi gave, with the key derived from the inbound text. */
+  private async deliver(binding: Binding, message: InboundMessage): Promise<boolean> {
+    const { store, secrets, control, log } = this.deps;
+    const ids = { binding_id: binding.id, message_id: message.chertMessageId };
+    const apiKey = await secrets.get(binding.id, 'chert_api_key');
+    const phone = await secrets.get(binding.id, 'owner_phone');
+    if (!apiKey || !phone || !binding.chertProjectId || !binding.chertLineId || !message.replySealed) {
+      await this.needsAttention(binding, 'chert_key_invalid');
+      return false;
+    }
+    const reply = secrets.openBody(binding.id, message.chertMessageId, 'reply', message.replySealed);
+    try {
+      const sent = await control.sendSharedMessage(apiKey, binding.chertProjectId,
+        { lineId: binding.chertLineId, recipient: phone, text: reply }, `nomi-reply-${binding.id}-${message.chertMessageId}`);
+      await store.transitionInbound(binding.id, message.chertMessageId, ['reply_pending'],
+        { state: 'replied', replySealed: null, replyChertId: sent.id, replyChertState: sent.state, notBefore: null });
+      log.info('reply_sent', { ...ids, state: sent.state });
+      return true;
+    } catch (error) {
+      if (!(error instanceof ChertError)) throw error;
+      const attempts = message.attempts + 1;
+      log.warn('reply_failed', { ...ids, kind: error.kind, code: error.code, attempts });
+      if (error.kind === 'unauthorized') {
+        await this.needsAttention(binding, 'chert_key_invalid');
+        return false;
+      }
+      if (error.ambiguous || error.kind === 'rate_limited') {
+        if (attempts >= MAX_REPLY_ATTEMPTS) {
+          await store.transitionInbound(binding.id, message.chertMessageId, ['reply_pending'],
+            { state: 'reply_unknown', outcome: error.code ?? error.kind, attempts });
+          return true;
+        }
+        await store.transitionInbound(binding.id, message.chertMessageId, ['reply_pending'],
+          { attempts, notBefore: new Date(this.now() + backoff(attempts, 2_000, 60_000)) });
+        return true;
+      }
+      await store.transitionInbound(binding.id, message.chertMessageId, ['reply_pending'],
+        { state: 'failed', outcome: error.code ?? error.kind, replySealed: null, attempts });
+      return true;
+    }
+  }
+
+  /** A short note from the connector, not from the Nomi. At most one per inbound text (same idempotency key). */
+  private async notice(binding: Binding, messageId: string, sentence: string): Promise<void> {
+    const apiKey = await this.deps.secrets.get(binding.id, 'chert_api_key');
+    const phone = await this.deps.secrets.get(binding.id, 'owner_phone');
+    if (!apiKey || !phone || !binding.chertProjectId || !binding.chertLineId) return;
+    try {
+      await this.deps.control.sendSharedMessage(apiKey, binding.chertProjectId,
+        { lineId: binding.chertLineId, recipient: phone, text: `Chert: ${sentence}` }, `nomi-notice-${binding.id}-${messageId}`);
+    } catch (error) {
+      this.deps.log.warn('notice_failed', { binding_id: binding.id, message_id: messageId, kind: error instanceof ChertError ? error.kind : 'error' });
+    }
+  }
+
+  private async needsAttention(binding: Binding, reason: NonNullable<Binding['reason']>, messageId?: string): Promise<void> {
+    const current = await this.deps.store.getBinding(binding.id);
+    if (!current || current.state !== 'ready') return;
+    await this.deps.store.updateBinding(binding.id, { state: 'needs_attention', reason });
+    this.deps.log.warn('binding_needs_attention', { binding_id: binding.id, reason });
+    this.deps.bindingChanged(binding.id);
+    if (messageId && (reason === 'nomi_key_invalid' || reason === 'nomi_missing')) {
+      await this.notice(binding, messageId, reason === 'nomi_key_invalid'
+        ? `Nomi refused the connection key. Reconnect Nomi at ${this.deps.publicOrigin} and your waiting texts will go through.`
+        : `The chosen Nomi is no longer in your Nomi account. Choose one again at ${this.deps.publicOrigin}.`);
+    }
+  }
+
+  private async onChertFailure(error: unknown, during: string): Promise<void> {
+    if (error instanceof ChertError && error.kind === 'unauthorized' && this.binding.state === 'ready') {
+      await this.needsAttention(this.binding, 'chert_key_invalid');
+      return;
+    }
+    this.deps.log.warn('chert_read_failed', {
+      binding_id: this.binding.id, during, kind: error instanceof ChertError ? error.kind : 'error', code: error instanceof ChertError ? error.code : undefined,
+    });
+  }
+}
+
+/**
+ * Start-up recovery across all bindings: a text left in `nomi_pending` may be in the companion's chat already, so it
+ * becomes `nomi_uncertain` and is never sent again. Replies left in `reply_pending` are resent by the loop with the same key.
+ */
+export async function recoverInterrupted(store: Store, log: Logger): Promise<number> {
+  const stuck = await store.listInboundInState('nomi_pending');
+  for (const message of stuck) {
+    await store.transitionInbound(message.bindingId, message.chertMessageId, ['nomi_pending'],
+      { state: 'nomi_uncertain', outcome: 'interrupted', textSealed: null });
+    log.warn('text_uncertain_after_restart', { binding_id: message.bindingId, message_id: message.chertMessageId });
+  }
+  return stuck.length;
+}

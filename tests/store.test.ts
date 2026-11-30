@@ -1,0 +1,111 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { MemoryStore } from '../src/store/memory.js';
+import { PostgresStore } from '../src/store/postgres.js';
+import type { Store } from '../src/store/types.js';
+import { startPostgres, type TestPostgres } from './helpers/postgres.js';
+
+/** The same contract for both stores: the message loop and the call holder rely on these exact behaviours. */
+function contract(name: string, make: () => Promise<Store>) {
+  describe(`${name} store`, () => {
+    let store: Store;
+    beforeAll(async () => { store = await make(); await store.migrate(); await store.migrate(); });
+
+    it('creates a binding in setup, patches it and lists by state', async () => {
+      const binding = await store.createBinding();
+      expect(binding.state).toBe('setup');
+      const ready = await store.updateBinding(binding.id, {
+        state: 'ready', ownerLast4: '4567', connectorScope: { binding_id: 'b1', connection_generation: 3 }, messagesSince: new Date('2026-11-30T10:00:00Z'),
+      });
+      expect(ready).toMatchObject({ state: 'ready', ownerLast4: '4567', connectorScope: { binding_id: 'b1', connection_generation: 3 } });
+      expect(ready.messagesSince?.toISOString()).toBe('2026-11-30T10:00:00.000Z');
+      expect((await store.listBindings(['ready'])).map(b => b.id)).toContain(binding.id);
+      expect((await store.listBindings(['disconnected'])).map(b => b.id)).not.toContain(binding.id);
+    });
+
+    it('stores, replaces, removes and clears secrets', async () => {
+      const { id } = await store.createBinding();
+      await store.setSecret(id, 'nomi_api_key', 'v1.a');
+      await store.setSecret(id, 'nomi_api_key', 'v1.b');
+      await store.setSecret(id, 'chert_api_key', 'v1.c');
+      expect(await store.getSecret(id, 'nomi_api_key')).toBe('v1.b');
+      await store.setSecret(id, 'nomi_api_key', null);
+      expect(await store.getSecret(id, 'nomi_api_key')).toBeUndefined();
+      await store.clearSecrets(id);
+      expect(await store.getSecret(id, 'chert_api_key')).toBeUndefined();
+    });
+
+    it('journals a message once and moves it only from the expected state', async () => {
+      const { id } = await store.createBinding();
+      const row = {
+        bindingId: id, chertMessageId: 'm1', chertCreatedAt: new Date('2026-11-30T10:00:01Z'), state: 'queued' as const, textSealed: 'v1.t',
+        replySealed: null, replyChertId: null, replyChertState: null, outcome: null, attempts: 0, notBefore: null,
+      };
+      expect(await store.insertInbound(row)).toBe(true);
+      expect(await store.insertInbound(row)).toBe(false);
+      const [first, second] = await Promise.all([
+        store.transitionInbound(id, 'm1', ['queued'], { state: 'nomi_pending', attempts: 1 }),
+        store.transitionInbound(id, 'm1', ['queued'], { state: 'nomi_pending', attempts: 1 }),
+      ]);
+      expect([first, second].filter(Boolean)).toHaveLength(1);
+      expect(await store.transitionInbound(id, 'm1', ['queued'], { state: 'skipped' })).toBeUndefined();
+      const moved = await store.transitionInbound(id, 'm1', ['nomi_pending'], { state: 'reply_pending', textSealed: null, replySealed: 'v1.r' });
+      expect(moved).toMatchObject({ state: 'reply_pending', textSealed: null, replySealed: 'v1.r', attempts: 1 });
+      expect((await store.listInboundInState('reply_pending')).map(m => m.chertMessageId)).toContain('m1');
+    });
+
+    it('lists messages in Chert time order', async () => {
+      const { id } = await store.createBinding();
+      for (const [mid, at] of [['c', 3], ['a', 1], ['b', 2]] as const) {
+        await store.insertInbound({
+          bindingId: id, chertMessageId: mid, chertCreatedAt: new Date(Date.UTC(2026, 10, 30, 10, 0, at)), state: 'queued', textSealed: null,
+          replySealed: null, replyChertId: null, replyChertState: null, outcome: null, attempts: 0, notBefore: null,
+        });
+      }
+      expect((await store.listInbound(id, ['queued'], 10)).map(m => m.chertMessageId)).toEqual(['a', 'b', 'c']);
+      expect((await store.listInbound(id, ['queued'], 1)).map(m => m.chertMessageId)).toEqual(['a']);
+    });
+
+    it('records calls and merges metrics', async () => {
+      const { id } = await store.createBinding();
+      await store.upsertCall({
+        bindingId: id, callId: 'call-1', state: 'offered', reason: null, room: 'nomi-call-1', offeredAt: new Date(),
+        decidedAt: null, bridgeReadyAt: null, endedAt: null, metrics: { turns: 0 },
+      });
+      expect((await store.listOpenCalls()).map(c => c.callId)).toContain('call-1');
+      await store.updateCall(id, 'call-1', { state: 'active', metrics: { greeting_ms: 900 } });
+      const ended = await store.updateCall(id, 'call-1', { state: 'ended', endedAt: new Date(), metrics: { turns: 4 } });
+      expect(ended?.metrics).toEqual({ turns: 4, greeting_ms: 900 });
+      expect((await store.listOpenCalls()).map(c => c.callId)).not.toContain('call-1');
+    });
+
+    it('keeps setup sessions and finds one by its pairing digest', async () => {
+      const { id } = await store.createBinding();
+      const session = await store.createSetupSession(id, new Date(Date.now() + 3_600_000));
+      await store.updateSetupSession(session.id, { pairingDigest: 'digest-1', pairingExpiresAt: new Date(Date.now() + 900_000) });
+      expect((await store.findSetupSessionByPairing('digest-1'))?.id).toBe(session.id);
+      await store.deleteSetupSession(session.id);
+      expect(await store.getSetupSession(session.id)).toBeUndefined();
+      expect(await store.getSetupSession('not-a-uuid')).toBeUndefined();
+    });
+  });
+}
+
+contract('memory', async () => new MemoryStore());
+
+let pg: TestPostgres | undefined;
+const stores: PostgresStore[] = [];
+beforeAll(async () => { pg = await startPostgres(); }, 60_000);
+afterAll(async () => { for (const s of stores) await s.close(); await pg?.stop(); }, 30_000);
+
+describe('postgres', () => {
+  it('runs when a local Postgres exists', () => {
+    if (!pg) console.warn('Postgres binaries not found: the Postgres store contract is skipped');
+    expect(true).toBe(true);
+  });
+});
+contract('postgres', async () => {
+  if (!pg) throw new Error('no postgres');
+  const store = new PostgresStore(pg.url);
+  stores.push(store);
+  return store;
+});

@@ -1,0 +1,38 @@
+{
+  "name": "nomi-connector",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Text and call your existing Nomi over iMessage and FaceTime Audio on a Chert line",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "start": "node dist/src/main.js"
+  },
+  "dependencies": {
+    "@hono/node-server": "2.1.11",
+    "@livekit/agents": "1.11.0",
+    "@livekit/agents-plugin-openai": "1.11.0",
+    "@livekit/agents-plugin-silero": "1.11.0",
+    "@livekit/rtc-node": "1.2.3",
+    "hono": "4.13.23",
+    "livekit-server-sdk": "2.20.1",
+    "pg": "8.23.1",
+    "ws": "8.21.3",
+    "zod": "4.6.5"
+  },
+  "devDependencies": {
+    "@types/node": "24.13.6",
+    "@types/pg": "8.23.1",
+    "@types/ws": "8.18.1",
+    "typescript": "6.0.2",
+    "vitest": "5.1.2"
+  },
+  "allowScripts": {
+    "onnxruntime-node@1.24.3": true
+  }
+}
