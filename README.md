@@ -33,7 +33,9 @@ Nomi.
   restart never sends a text to Nomi twice, and every reply is sent with an idempotency key, so it is never sent twice.
 - **Calls.** The connector holds the project's connector binding over Chert's relay, as `chert dev` does. It accepts a
   call only from the paired phone, opens a LiveKit room, and runs a speech session in it. It greets when Chert reports
-  that FaceTime is ready, in a voice clearly identified as the connector's voice, not Nomi's own voice.
+  that FaceTime is ready, in a stock voice that suits the Nomi's gender and is clearly identified as the connector's
+  voice, not Nomi's own voice. The greeting, the short "one moment" cues and a warning about 20 seconds before the
+  call's time runs out are made ahead, so they play at once; replies play as their audio arrives.
 - **Both together.** A call owns the companion while it lasts: texts sent during the call wait and are answered in order
   when it ends. Nomi refuses overlapping requests, so the connector never sends two at once.
 - **Failures are told plainly.** A busy Nomi is retried after a pause; a revoked key, a daily limit, an over-long text or
