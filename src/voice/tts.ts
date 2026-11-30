@@ -79,6 +79,9 @@ export class StreamingSpeech extends tts.TTS {
 
   constructor(readonly options: StreamingSpeechOptions) {
     super(SPEECH_SAMPLE_RATE, 1, { streaming: false });
+    // A failed synthesis is reported on its own stream (its `error`), which every user here reads. Without a listener
+    // the emitter would throw instead; the voice session adds its own listener when it uses this instance.
+    this.on('error', () => undefined);
   }
 
   override get model(): string {

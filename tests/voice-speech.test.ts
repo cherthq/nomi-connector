@@ -1,9 +1,9 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { ReadableStream } from 'node:stream/web';
+import { ReadableStream } from 'node:stream/web';
 import { AudioFrame } from '@livekit/rtc-node';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { PreparedSpeech, type SpeechSource } from '../src/voice/prepared.js';
+import { PreparedLines, PreparedSpeech, speakPrepared, type SpeechSource } from '../src/voice/prepared.js';
 import { quietVoiceLogs } from '../src/voice/session.js';
 import { SPEECH_SAMPLE_RATE, StreamingSpeech, openaiSpeechTransport, type SpeechRequest, type SpeechResponse, type SpeechTransport } from '../src/voice/tts.js';
 import { GENDER_VOICES, genderOf, voiceFor } from '../src/voice/voices.js';
@@ -265,5 +265,116 @@ describe('the call voice', () => {
   it('takes a configured voice for a gender, and the default for a gender left out', () => {
     expect(voiceFor('Male', 'verse', { male: 'onyx' })).toBe('onyx');
     expect(voiceFor('Female', 'verse', { male: 'onyx' })).toBe('verse');
+  });
+});
+
+/** A text stream the test feeds by hand and closes when it wants. */
+function textStream(): { stream: ReadableStream<string>; push(text: string): void; close(): void } {
+  let controller!: ReadableStreamDefaultController<string>;
+  const stream = new ReadableStream<string>({ start(c) { controller = c; } });
+  return { stream, push: text => controller.enqueue(text), close: () => controller.close() };
+}
+
+async function readText(stream: ReadableStream<string>): Promise<string> {
+  let out = '';
+  for await (const chunk of stream) out += chunk;
+  return out;
+}
+
+describe('fixed lines made once per voice', () => {
+  function lines() {
+    const made: Array<{ voice: string; text: string; source: FakeSource }> = [];
+    const prepared = new PreparedLines((voice, text) => {
+      const source = new FakeSource();
+      made.push({ voice, text, source });
+      return source;
+    }, { firstFrameMs: 1000 });
+    return { prepared, made };
+  }
+
+  it('makes each line once per voice and plays it only once all of it is in', async () => {
+    const { prepared, made } = lines();
+    prepared.prepare('ash', ['One sec.', 'Just a second.']);
+    prepared.prepare('ash', ['One sec.', 'Just a second.']);
+    prepared.prepare('coral', ['One sec.']);
+    expect(made.map(m => `${m.voice}:${m.text}`)).toEqual(['ash:One sec.', 'ash:Just a second.', 'coral:One sec.']);
+    expect(prepared.play('ash', 'One sec.')).toBeUndefined();
+    made[0]!.source.push(tone(7), tone(8), 'end');
+    await later(5);
+    expect(await read(prepared.play('ash', ' One sec. ')!)).toEqual([7, 8]);
+    // Played again, from the same audio.
+    expect(await read(prepared.play('ash', 'One sec.')!)).toEqual([7, 8]);
+    expect(prepared.play('coral', 'One sec.')).toBeUndefined();
+  });
+
+  it('makes a line again after its making failed', async () => {
+    const { prepared, made } = lines();
+    prepared.prepare('ash', ['One sec.']);
+    made[0]!.source.push(new Error('refused'));
+    await later(5);
+    prepared.prepare('ash', ['One sec.']);
+    expect(made).toHaveLength(2);
+  });
+
+  it('knows which text could still become one of a voice\'s lines', () => {
+    const { prepared } = lines();
+    prepared.prepare('ash', ['Mm, one moment.']);
+    expect(prepared.couldBe('ash', '')).toBe(true);
+    expect(prepared.couldBe('ash', 'Mm, one')).toBe(true);
+    expect(prepared.couldBe('ash', 'Mm, one moment.')).toBe(true);
+    expect(prepared.couldBe('ash', 'Mm, two')).toBe(false);
+    expect(prepared.couldBe('coral', 'Mm')).toBe(false);
+  });
+});
+
+describe('the text to speech node of a call', () => {
+  const memory = (ready: Record<string, number[]>) => ({
+    couldBe: (text: string) => Object.keys(ready).some(line => line.startsWith(text.trim())),
+    play: (text: string) => ready[text.trim()] ? new ReadableStream<AudioFrame>({
+      start(controller) { for (const n of ready[text.trim()]!) controller.enqueue(tone(n)); controller.close(); },
+    }) : undefined,
+  });
+
+  it('plays a prepared line from memory, whatever chunks it came in', async () => {
+    const text = textStream();
+    const synthesized: string[] = [];
+    const done = speakPrepared(text.stream, memory({ 'Mm, one moment.': [4, 5] }), async rest => { synthesized.push(await readText(rest)); return null; });
+    text.push('Mm, one ');
+    text.push('moment.');
+    text.close();
+    expect(await read((await done)!)).toEqual([4, 5]);
+    expect(synthesized).toEqual([]);
+  });
+
+  it('hands other text to synthesis at once, without waiting for the rest of it', async () => {
+    const text = textStream();
+    let handed: ReadableStream<string> | undefined;
+    const node = speakPrepared(text.stream, memory({ 'Mm, one moment.': [1] }), async rest => { handed = rest; return null; });
+    text.push('Hello there. ');
+    await node;
+    expect(handed).toBeDefined();
+    const reader = handed!.getReader();
+    expect((await reader.read()).value).toBe('Hello there. ');
+    text.push('How are you?');
+    expect((await reader.read()).value).toBe('How are you?');
+    text.close();
+    expect((await reader.read()).done).toBe(true);
+  });
+
+  it('synthesizes a line whose audio is not ready, and a line that turned out longer', async () => {
+    const notReady = textStream();
+    const said: string[] = [];
+    const lines = { couldBe: () => true, play: () => undefined };
+    const first = speakPrepared(notReady.stream, lines, async rest => { said.push(await readText(rest)); return null; });
+    notReady.push('One sec.');
+    notReady.close();
+    await first;
+    const longer = textStream();
+    const second = speakPrepared(longer.stream, memory({ 'One sec.': [1] }), async rest => { said.push(await readText(rest)); return null; });
+    longer.push('One sec.');
+    longer.push(' Then more.');
+    longer.close();
+    await second;
+    expect(said).toEqual(['One sec.', 'One sec. Then more.']);
   });
 });

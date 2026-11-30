@@ -1,4 +1,4 @@
-import type { AudioFrame } from '@livekit/rtc-node';
+import { AudioFrame } from '@livekit/rtc-node';
 import { ReadableStream } from 'node:stream/web';
 
 /**
@@ -54,7 +54,9 @@ export class PreparedSpeech {
       pull: async controller => {
         for (;;) {
           if (next < this.frames.length) {
-            controller.enqueue(this.frames[next]!);
+            // A fresh frame over the same samples: a line played more than once never shares a frame's own state.
+            const frame = this.frames[next]!;
+            controller.enqueue(new AudioFrame(frame.data, frame.sampleRate, frame.channels, frame.samplesPerChannel));
             next += 1;
             return;
           }
@@ -95,4 +97,84 @@ export class PreparedSpeech {
     this.waiting.clear();
     for (const resolve of waiting) resolve();
   }
+}
+
+/**
+ * Short fixed lines of the connector (the thinking cues, the warning before the call's time runs out), made once per
+ * voice for the whole process and then played from memory, so a cue is heard when it is due and not a text to speech
+ * request later. A line whose making failed is made again the next time it is prepared.
+ */
+export class PreparedLines {
+  private readonly lines = new Map<string, PreparedSpeech>();
+
+  constructor(private readonly make: (voice: string, text: string) => SpeechSource, private readonly options: PreparedOptions) {}
+
+  /** Starts making each line that is neither ready nor being made. */
+  prepare(voice: string, texts: readonly string[]): void {
+    for (const text of texts) {
+      const key = lineKey(voice, text);
+      if (this.lines.get(key)?.usable) continue;
+      this.lines.set(key, new PreparedSpeech(this.make(voice, text), this.options));
+    }
+  }
+
+  /** The line's audio once all of it is in memory. Undefined otherwise: the line is then made live. */
+  play(voice: string, text: string): ReadableStream<AudioFrame> | undefined {
+    const line = this.lines.get(lineKey(voice, text));
+    return line?.ready ? line.stream(() => {}) : undefined;
+  }
+
+  /** True while the text could still grow into one of this voice's lines. */
+  couldBe(voice: string, text: string): boolean {
+    const prefix = lineKey(voice, text.trimStart());
+    for (const key of this.lines.keys()) if (key.startsWith(prefix)) return true;
+    return false;
+  }
+}
+
+const lineKey = (voice: string, text: string) => `${voice}\n${text.trim()}`;
+
+/**
+ * The text to speech node of a call: a segment that is exactly a prepared line plays from memory; any other text is
+ * synthesized as usual. Text is held back only while it could still be a prepared line, so a reply is not delayed.
+ */
+export async function speakPrepared(
+  text: ReadableStream<string> | AsyncIterable<string>,
+  lines: { couldBe(text: string): boolean; play(text: string): ReadableStream<AudioFrame> | undefined },
+  synthesize: (text: ReadableStream<string>) => Promise<ReadableStream<AudioFrame> | null>,
+): Promise<ReadableStream<AudioFrame> | null> {
+  const reader = text[Symbol.asyncIterator]();
+  let held = '';
+  for (;;) {
+    const { done, value } = await reader.next();
+    if (done) {
+      const prepared = lines.play(held);
+      if (prepared) return prepared;
+      return synthesize(new ReadableStream<string>({
+        start(controller) {
+          if (held) controller.enqueue(held);
+          controller.close();
+        },
+      }));
+    }
+    held += value;
+    if (!lines.couldBe(held)) break;
+  }
+  // Not a prepared line: what was held goes first, then the rest of the segment as it comes.
+  let first: string | undefined = held;
+  return synthesize(new ReadableStream<string>({
+    async pull(controller) {
+      if (first !== undefined) {
+        controller.enqueue(first);
+        first = undefined;
+        return;
+      }
+      const { done, value } = await reader.next();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    async cancel() {
+      await reader.return?.();
+    },
+  }));
 }

@@ -1,13 +1,13 @@
 import { FlushSentinel, initializeLogger, llm, loggerOptions, voice, type VAD } from '@livekit/agents';
 import * as openai from '@livekit/agents-plugin-openai';
 import * as silero from '@livekit/agents-plugin-silero';
-import { Room, RoomEvent, type RemoteParticipant } from '@livekit/rtc-node';
+import { Room, RoomEvent, type AudioFrame, type RemoteParticipant } from '@livekit/rtc-node';
 import type { ReadableStream } from 'node:stream/web';
 import type { Logger } from '../log.js';
 import { CallMetrics } from './metrics.js';
-import { PreparedSpeech } from './prepared.js';
+import { PreparedLines, PreparedSpeech, speakPrepared } from './prepared.js';
 import { StreamingSpeech, openaiSpeechTransport, type SpeechTransport } from './tts.js';
-import { ThinkingCues } from './speech.js';
+import { ENDING_SOON, THINKING_CUES, ThinkingCues } from './speech.js';
 import { answerTurn } from './turn.js';
 import { GENDER_VOICES, voiceFor, type CompanionGender } from './voices.js';
 
@@ -16,9 +16,12 @@ import { GENDER_VOICES, voiceFor, type CompanionGender } from './voices.js';
  * the line's bridge, turns each finished caller turn into text, sends it to Nomi through `reply`, and speaks the answer.
  *
  * The voice pipeline is LiveKit's `voice.AgentSession` with Silero voice activity detection, OpenAI speech to text, and
- * OpenAI text to speech that plays as it arrives (tts.ts). It has no language model of its own: Nomi answers. The session only runs `llmNode` when it has a
- * model of the `llm.LLM` kind (with none it drops every finished turn), so it gets a stand-in model that is never
- * called, and the agent's `llmNode` does the Nomi turn instead.
+ * OpenAI text to speech that plays as it arrives (tts.ts). It has no language model of its own: Nomi answers. The
+ * session only runs `llmNode` when it has a model of the `llm.LLM` kind (with none it drops every finished turn), so it
+ * gets a stand-in model that is never called, and the agent's `llmNode` does the Nomi turn instead.
+ *
+ * What the line says in its own words is made ahead (prepared.ts): the greeting while the call is prepared, and the
+ * thinking cues and the warning before the end once per voice, so they play from memory when they are due.
  */
 
 export interface VoiceCallSpec {
@@ -75,6 +78,17 @@ export interface VoiceSettings {
   sttStreaming?: boolean;
 }
 
+/** The connector's own fixed lines, made once per voice and played from memory. */
+const PREPARED_LINES: readonly string[] = [...THINKING_CUES, ENDING_SOON];
+/** A fixed line whose audio has not started arriving by then is made again on a later call. */
+const LINE_FIRST_FRAME_MS = 10_000;
+
+/** What a call's text to speech node asks of the prepared lines. */
+interface LinesForCall {
+  couldBe(text: string): boolean;
+  play(text: string): ReadableStream<AudioFrame> | undefined;
+}
+
 let vadLoad: Promise<VAD> | undefined;
 
 /** Silero's model loads once per process and serves every call. */
@@ -97,10 +111,15 @@ export function quietVoiceLogs(): void {
 export class LiveKitVoice implements VoiceRunner {
   /** One pool of speech connections for every call of the process. */
   private readonly speech: SpeechTransport;
+  private readonly lines: PreparedLines;
 
   constructor(private readonly settings: VoiceSettings, private readonly log: Logger) {
     quietVoiceLogs();
     this.speech = openaiSpeechTransport({ apiKey: settings.openaiApiKey });
+    this.lines = new PreparedLines(
+      (voice, text) => new StreamingSpeech({ transport: this.speech, model: settings.ttsModel, voice }).synthesize(text),
+      { firstFrameMs: LINE_FIRST_FRAME_MS },
+    );
   }
 
   async prewarm(): Promise<void> {
@@ -108,7 +127,11 @@ export class LiveKitVoice implements VoiceRunner {
   }
 
   start(spec: VoiceCallSpec): VoiceCall {
-    return new LiveKitVoiceCall(spec, this.settings, this.voiceFor(spec.companionGender), this.speech, this.log);
+    const callVoice = this.voiceFor(spec.companionGender);
+    // A cue is due seconds into a turn at the earliest, so lines started now are ready for this call's first turn.
+    this.lines.prepare(callVoice, PREPARED_LINES);
+    const lines: LinesForCall = { couldBe: text => this.lines.couldBe(callVoice, text), play: text => this.lines.play(callVoice, text) };
+    return new LiveKitVoiceCall(spec, this.settings, callVoice, this.speech, lines, this.log);
   }
 
   /** The voice a call with this companion speaks in. */
@@ -132,7 +155,10 @@ class NomiAgent extends voice.Agent {
   /** Ids of caller messages whose words already went to Nomi. */
   private readonly sent = new Set<string>();
 
-  constructor(private readonly onTurn: (text: string, markSent: () => void) => ReadableStream<string | typeof FlushSentinel>) {
+  constructor(
+    private readonly onTurn: (text: string, markSent: () => void) => ReadableStream<string | typeof FlushSentinel>,
+    private readonly lines: LinesForCall,
+  ) {
     super({ instructions: 'Carry the caller turn to Nomi and speak its reply.' });
   }
 
@@ -140,6 +166,11 @@ class NomiAgent extends voice.Agent {
     const pending = unsentUserTurn(chatCtx, this.sent);
     if (!pending) return null;
     return this.onTurn(pending.text, () => { for (const id of pending.ids) this.sent.add(id); });
+  }
+
+  /** A prepared line plays from memory; everything else is synthesized as it comes. */
+  override async ttsNode(text: ReadableStream<string> | AsyncIterable<string>, modelSettings: voice.ModelSettings): Promise<ReadableStream<AudioFrame> | null> {
+    return speakPrepared(text, this.lines, rest => voice.Agent.default.ttsNode(this, rest, modelSettings));
   }
 }
 
@@ -194,10 +225,10 @@ class LiveKitVoiceCall implements VoiceCall {
   private readonly cues = new ThinkingCues();
 
   constructor(
-    private readonly spec: VoiceCallSpec, private readonly settings: VoiceSettings, voice: string, transport: SpeechTransport,
-    private readonly log: Logger,
+    private readonly spec: VoiceCallSpec, private readonly settings: VoiceSettings, ttsVoice: string, transport: SpeechTransport,
+    private readonly lines: LinesForCall, private readonly log: Logger,
   ) {
-    this.speech = new StreamingSpeech({ transport, model: settings.ttsModel, voice });
+    this.speech = new StreamingSpeech({ transport, model: settings.ttsModel, voice: ttsVoice });
     // Made while the call is prepared and the bridge connects, so it plays at once on `bridge_ready`.
     this.greetingAudio = new PreparedSpeech(this.speech.synthesize(spec.greeting), { firstFrameMs: GREETING_FIRST_FRAME_MS });
     this.ended = new Promise(resolve => { this.resolveEnded = resolve; });
@@ -286,7 +317,7 @@ class LiveKitVoiceCall implements VoiceCall {
     this.watch(session);
     this.session = session;
     await session.start({
-      agent: new NomiAgent((text, markSent) => this.turn(text, markSent)),
+      agent: new NomiAgent((text, markSent) => this.turn(text, markSent), this.lines),
       room: this.room,
       record: false,
       inputOptions: {
