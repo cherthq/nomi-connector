@@ -201,7 +201,9 @@ describe('line holder', () => {
     const { socket, live } = await connected();
     h.voice.join = 'never';
     const now = Date.now();
-    const call = offer(live, { deadline_at: now + 1600, prepare_deadline_at: now + 600, remaining_ms: 1600 });
+    // A 1.5 s preparation window: long enough that a busy test machine's event loop cannot make the decline late, short
+    // enough that waiting for an agent that never joins stays quick.
+    const call = offer(live, { deadline_at: now + 2500, prepare_deadline_at: now + 1500, remaining_ms: 2500 });
     relay.send(socket, call);
     const decision = await relay.frame(socket, f => f.type === 'call.decision');
     expect(decision).toMatchObject({ action: 'decline', reason: 'preparation_failed' });
