@@ -64,9 +64,56 @@ npm run build && node --env-file=.env dist/src/main.js
 Configuration is described in `.env.example`. Without `DATABASE_URL` state is kept in memory, which is only for local
 runs. Without the LiveKit and OpenAI settings the connector serves texts only.
 
-Deployment is one container (`Dockerfile`) with Postgres. Run exactly one replica with no deploy overlap, a health
-check on `/healthz`, and a short drain on stop: a connector binding has one holder at a time, and a stopping process
-closes its relay sockets first so the next one takes the line at once.
+Deployment is one container (`Dockerfile`) with Postgres. See [Operations](#operations) before the first deploy.
+
+## Operations
+
+**One replica, no deploy overlap.** Run exactly one replica, and set the service so the old deployment stops before the
+new one starts. A connector binding has one holder at a time: a second process would fence the first. Give the process
+a short drain on stop; it closes its relay sockets first, so the next one takes the line at once.
+
+**Health.** `GET /healthz` answers `200 {"ok":true}` while the process serves HTTP. It touches nothing else, so it is
+the platform's health check.
+
+**Readiness.** `GET /readyz` answers `200` when the store answers a trivial query within 2 seconds, and `503` when it
+does not. The body is only `{"ok":...,"store":"ok"|"timeout"|"error"}`. One check runs at a time and its answer is
+reused for a second, so frequent probes cost the store at most one query a second.
+
+**Operator view.** Set `OPERATOR_TOKEN` (32 characters or more) and send it as `Authorization: Bearer <token>`.
+Without it, or with any other value, the operator routes answer 404.
+
+- `GET /operator/summary`: totals in short form. Bindings by state and attention reason; texts of the last 24 hours by
+  final state (open, replied, uncertain, reply unknown, failed, expired, skipped); replies by Chert state (sent,
+  pending, unknown); calls of the last 24 hours by state, with the median and max of each call metric (`turns`,
+  `greeting_ms`, `first_audio_p50_ms`, `nomi_p50_ms` and the others); running message loops and line holders; uptime
+  and the build commit.
+- `GET /operator/bindings`: the same in full (failures and uncertain texts by outcome code, calls by end reason, Chert's
+  reply states), plus each binding's id, state and reason.
+
+Both carry counts and codes only: no phone number, no Nomi name, no words, no credential. The commit comes from
+`RAILWAY_GIT_COMMIT_SHA`, else `BUILD_COMMIT`, when either holds a git commit id.
+
+**Smoke test after a deploy.**
+
+```sh
+node scripts/smoke.ts https://connector.example.com
+OPERATOR_TOKEN=... node scripts/smoke.ts https://connector.example.com   # also checks the operator route with it
+```
+
+It checks health and readiness, the home page's content security policy and security headers, that a cross-origin
+POST to `/setup/start` is refused with 403, and that the operator routes answer 404 without the token. It prints PASS,
+FAIL or SKIP for each check, never the token, and exits 1 when a check fails. Node 22.18 or newer runs it directly.
+
+**Rotating the seal key.** The highest key version seals; every configured version opens. To rotate from version 1 to 2:
+
+1. Make a key: `openssl rand -base64 32`.
+2. Move the current key to `CONNECTOR_SEAL_KEY_V1`, set the new key as `CONNECTOR_SEAL_KEY` with
+   `CONNECTOR_SEAL_KEY_VERSION=2`, and deploy. The new version must be the highest one configured.
+3. New values are sealed with version 2. A stored credential sealed with version 1 still opens, and is sealed again with
+   version 2 when it is next read. Ready bindings keep working; a setup in progress starts again, because the setup
+   cookie, form tokens and pairing codes derive from the current key.
+4. Remove `CONNECTOR_SEAL_KEY_V1` only when no stored value starts with `v1.` (`binding_secrets.sealed`, the
+   `*_sealed` columns of `inbound_messages` and `setup_sessions`). A value whose key is gone does not open.
 
 ## Security
 
