@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { MemoryStore } from '../src/store/memory.js';
 import { PostgresStore } from '../src/store/postgres.js';
-import type { Store } from '../src/store/types.js';
+import type { InboundTally, Store } from '../src/store/types.js';
 import { startPostgres, type TestPostgres } from './helpers/postgres.js';
 
 /** The same contract for both stores: the message loop and the call holder rely on these exact behaviours. */
@@ -90,6 +90,53 @@ function contract(name: string, make: () => Promise<Store>) {
       await store.deleteSetupSession(session.id);
       expect(await store.getSetupSession(session.id)).toBeUndefined();
       expect(await store.getSetupSession('not-a-uuid')).toBeUndefined();
+    });
+
+    it('answers a ping', async () => {
+      await expect(store.ping()).resolves.toBeUndefined();
+    });
+
+    it('tallies texts journaled since a time by state, outcome and Chert reply state', async () => {
+      // Other tests in this contract journal texts too: compare before and after, not absolute counts.
+      const since = new Date(Date.now() - 3_600_000);
+      const key = (t: InboundTally) => `${t.state}|${t.outcome}|${t.replyChertState}`;
+      const tallyMap = async () => new Map((await store.tallyInboundSince(since)).map(t => [key(t), t.count]));
+      const before = await tallyMap();
+      const { id } = await store.createBinding();
+      const base = {
+        bindingId: id, chertCreatedAt: new Date(), textSealed: null, replySealed: null, replyChertId: null, replyChertState: null, outcome: null,
+        attempts: 0, notBefore: null,
+      };
+      await store.insertInbound({ ...base, chertMessageId: 't1', state: 'replied', replyChertId: 'r1', replyChertState: 'sent' });
+      await store.insertInbound({ ...base, chertMessageId: 't2', state: 'replied', replyChertId: 'r2', replyChertState: 'sent' });
+      await store.insertInbound({ ...base, chertMessageId: 't3', state: 'replied', replyChertId: 'r3', replyChertState: 'queued' });
+      await store.insertInbound({ ...base, chertMessageId: 't4', state: 'failed', outcome: 'nomi_quota' });
+      await store.insertInbound({ ...base, chertMessageId: 't5', state: 'reply_unknown', outcome: 'timeout' });
+      const after = await tallyMap();
+      const delta = (k: string) => (after.get(k) ?? 0) - (before.get(k) ?? 0);
+      expect(delta('replied|null|sent')).toBe(2);
+      expect(delta('replied|null|queued')).toBe(1);
+      expect(delta('failed|nomi_quota|null')).toBe(1);
+      expect(delta('reply_unknown|timeout|null')).toBe(1);
+      for (const count of after.values()) expect(Number.isInteger(count)).toBe(true);
+      expect(await store.tallyInboundSince(new Date(Date.now() + 3_600_000))).toEqual([]);
+    });
+
+    it('lists calls offered since a time, newest first, up to a limit', async () => {
+      const { id } = await store.createBinding();
+      // Far in the future, so these are the newest calls in the store whatever other tests recorded.
+      const at = (hour: number) => new Date(Date.UTC(2099, 0, 1, hour));
+      for (const [callId, hour] of [['old', 1], ['mid', 5], ['new', 9]] as const) {
+        await store.upsertCall({
+          bindingId: id, callId, state: 'ended', reason: 'caller_left', room: null, offeredAt: at(hour), decidedAt: null, bridgeReadyAt: null,
+          endedAt: null, metrics: { turns: hour, greeting_ms: 100 * hour },
+        });
+      }
+      const calls = await store.listCallsSince(at(3), 100);
+      expect(calls.filter(c => c.bindingId === id).map(c => c.callId)).toEqual(['new', 'mid']);
+      expect(calls[0]).toMatchObject({ callId: 'new', state: 'ended', reason: 'caller_left', metrics: { turns: 9, greeting_ms: 900 } });
+      expect((await store.listCallsSince(at(3), 1)).map(c => c.callId)).toEqual(['new']);
+      expect(await store.listCallsSince(at(10), 100)).toEqual([]);
     });
   });
 }

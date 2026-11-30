@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type {
-  Binding, BindingPatch, BindingState, CallPatch, CallRecord, InboundMessage, InboundPatch, InboundState, SecretName, SetupSession, SetupSessionPatch, Store,
+  Binding, BindingPatch, BindingState, CallPatch, CallRecord, InboundMessage, InboundPatch, InboundState, InboundTally, SecretName, SetupSession,
+  SetupSessionPatch, Store,
 } from './types.js';
 
 /** State in memory, for tests and local runs. Same behaviour as the Postgres store, including the forward-only moves. */
@@ -140,5 +141,27 @@ export class MemoryStore implements Store {
   async findSetupSessionByPairing(pairingDigest: string): Promise<SetupSession | undefined> {
     for (const session of this.sessions.values()) if (session.pairingDigest === pairingDigest) return { ...session };
     return undefined;
+  }
+
+  async ping(): Promise<void> {}
+
+  async tallyInboundSince(since: Date): Promise<InboundTally[]> {
+    const tallies = new Map<string, InboundTally>();
+    for (const m of this.inbound.values()) {
+      if (m.receivedAt.getTime() < since.getTime()) continue;
+      const key = JSON.stringify([m.state, m.outcome, m.replyChertState]);
+      const tally = tallies.get(key) ?? { state: m.state, outcome: m.outcome, replyChertState: m.replyChertState, count: 0 };
+      tally.count += 1;
+      tallies.set(key, tally);
+    }
+    return [...tallies.values()];
+  }
+
+  async listCallsSince(since: Date, limit: number): Promise<CallRecord[]> {
+    return [...this.calls.values()]
+      .filter(c => c.offeredAt.getTime() >= since.getTime())
+      .sort((a, b) => b.offeredAt.getTime() - a.offeredAt.getTime())
+      .slice(0, limit)
+      .map(c => ({ ...c, metrics: { ...c.metrics } }));
   }
 }

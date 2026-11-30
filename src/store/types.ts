@@ -88,6 +88,14 @@ export interface InboundMessage {
 export type InboundPatch = Partial<Pick<InboundMessage,
   'state' | 'textSealed' | 'replySealed' | 'replyChertId' | 'replyChertState' | 'outcome' | 'attempts' | 'notBefore'>>;
 
+/** How many inbound texts share one state, outcome and Chert reply state. Codes and counts only, for the operator. */
+export interface InboundTally {
+  state: InboundState;
+  outcome: string | null;
+  replyChertState: string | null;
+  count: number;
+}
+
 export type CallState = 'offered' | 'declined' | 'accepted' | 'active' | 'ended' | 'failed';
 
 export interface CallRecord {
@@ -161,4 +169,13 @@ export interface Store {
   updateSetupSession(id: string, patch: SetupSessionPatch): Promise<SetupSession>;
   deleteSetupSession(id: string): Promise<void>;
   findSetupSessionByPairing(pairingDigest: string): Promise<SetupSession | undefined>;
+
+  // Operations: read-only queries for the readiness check and the operator view.
+
+  /** Resolves when the store answers a trivial query (readiness). */
+  ping(): Promise<void>;
+  /** Inbound texts journaled at or after `since`, counted by state, outcome and Chert reply state. */
+  tallyInboundSince(since: Date): Promise<InboundTally[]>;
+  /** Calls offered at or after `since`, newest first, at most `limit`. */
+  listCallsSince(since: Date, limit: number): Promise<CallRecord[]>;
 }

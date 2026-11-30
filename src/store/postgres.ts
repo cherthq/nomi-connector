@@ -1,6 +1,7 @@
 import pg from 'pg';
 import type {
-  Binding, BindingPatch, BindingState, CallPatch, CallRecord, InboundMessage, InboundPatch, InboundState, SecretName, SetupSession, SetupSessionPatch, Store,
+  Binding, BindingPatch, BindingState, CallPatch, CallRecord, InboundMessage, InboundPatch, InboundState, InboundTally, SecretName, SetupSession,
+  SetupSessionPatch, Store,
 } from './types.js';
 
 /**
@@ -335,5 +336,24 @@ export class PostgresStore implements Store {
   async findSetupSessionByPairing(pairingDigest: string): Promise<SetupSession | undefined> {
     const { rows } = await this.pool.query('select * from setup_sessions where pairing_digest = $1 limit 1', [pairingDigest]);
     return rows[0] ? toSession(rows[0]) : undefined;
+  }
+
+  async ping(): Promise<void> {
+    await this.pool.query('select 1');
+  }
+
+  async tallyInboundSince(since: Date): Promise<InboundTally[]> {
+    const { rows } = await this.pool.query(
+      `select state, outcome, reply_chert_state, count(*)::int as count from inbound_messages
+       where received_at >= $1 group by state, outcome, reply_chert_state`, [since]);
+    return rows.map(row => ({
+      state: row.state as InboundState, outcome: (row.outcome as string) ?? null,
+      replyChertState: (row.reply_chert_state as string) ?? null, count: Number(row.count),
+    }));
+  }
+
+  async listCallsSince(since: Date, limit: number): Promise<CallRecord[]> {
+    const { rows } = await this.pool.query('select * from calls where offered_at >= $1 order by offered_at desc limit $2', [since, limit]);
+    return rows.map(toCall);
   }
 }
