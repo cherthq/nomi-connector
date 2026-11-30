@@ -16,7 +16,12 @@ npm run typecheck      # tsc, no output on success
 npm test               # vitest; the Postgres store tests start a throwaway cluster when Postgres 16 binaries exist
 npm run build          # dist/
 npm start              # needs CONNECTOR_SEAL_KEY; see .env.example
+node scripts/preview-pages.ts 4317   # every setup and status page with sample data, light and dark, on 127.0.0.1
 ```
+
+For page work, change `src/web/pages.ts`, look at every step in the preview at a laptop height (about 700 px) and at
+phone width, in both themes, before committing. On a laptop or desktop the page itself must not scroll: the frame
+takes the window's height and only the step column scrolls.
 
 Set `NOMI_TEST_POSTGRES_BIN` to a folder with `initdb`, `postgres` and `pg_isready` when they are not on the usual paths.
 Without them the Postgres store contract fails loudly rather than passing silently; install Postgres 16 or point the
@@ -36,14 +41,19 @@ variable at it.
 | `src/core/companion.ts` | One Nomi request at a time per binding; a call owns the companion while it lasts |
 | `src/chert/control.ts` | Chert control plane client (sign-in, connectors, lines, calls, Shared messages) |
 | `src/chert/relay.ts`, `src/chert/protocol.ts` | The connector relay WebSocket and its frames |
-| `src/voice/` | LiveKit rooms and the speech session (speech to text, Nomi, text to speech) |
+| `src/voice/session.ts`, `src/voice/turn.ts` | The speech session in the call's room; one caller turn to one Nomi message |
+| `src/voice/tts.ts`, `src/voice/prepared.ts`, `src/voice/voices.ts` | Streaming speech, audio prepared ahead (greeting, cues, time warning), the voice for a Nomi's gender |
+| `src/voice/room.ts`, `src/voice/speech.ts`, `src/voice/metrics.ts` | LiveKit rooms and tokens, the connector's spoken lines, call timings |
 | `src/nomi/client.ts` | Nomi API client and error kinds |
 | `src/store/` | `Store` interface, Postgres and in-memory implementations |
-| `src/web/` | Setup and status pages, health and operator routes |
+| `src/web/app.ts` | Routes: setup steps, status, avatar, assets, health, readiness and operator views |
+| `src/web/pages.ts` | Server-rendered pages: one nonce'd stylesheet and script, no outside assets |
+| `src/web/assets.ts`, `src/web/limit.ts` | The Chert logo served from this origin; the sign-in start rate limit |
 | `src/seal.ts`, `src/log.ts` | Sealing at rest and redacted structured logs |
 | `src/ops.ts` | Readiness check and the operator view's counts (numbers only, no identities beyond binding ids) |
 | `scripts/smoke.ts` | Post-deploy smoke test: `node scripts/smoke.ts <base URL>`; set `OPERATOR_TOKEN` to include the operator check |
 | `scripts/voice-smoke.ts` | Live call voice test on a LiveKit project with a stand-in reply; prints timings only |
+| `scripts/preview-pages.ts` | Local gallery of every page with sample data, for design work |
 
 ## Invariants: do not break these
 
@@ -61,6 +71,14 @@ variable at it.
    binding, skips queued texts and removes the credentials.
 8. **One replica.** A connector binding has one holder; a second process would fence the first. The hosting service
    runs one replica with no deploy overlap, set on the service itself (see README).
+9. **A new sign-in to a paired binding proves the phone first.** It may see status and disconnect; changing a key or the
+   Nomi needs a code texted from the paired phone (only a Chert API key that Chert stopped accepting may be replaced
+   without one), and the paired phone is told about every change.
+10. **Nothing runs unobserved.** Every promise that is not awaited (timers, event handlers) ends in a `.catch` that
+    logs. An unhandled rejection would otherwise be logged only by the last-resort handler in `src/main.ts`, and an
+    uncaught exception stops the process.
+11. **A text loop keeps going when calls are refused.** A taken or unavailable line sets a reason on a ready binding
+    and turns calls off; only a key problem pauses the binding.
 
 ## Conventions
 
@@ -68,6 +86,7 @@ variable at it.
 - New behaviour comes with a test that fails before the change. Tests are deterministic and use no network: fake
   `fetch`, a fake relay on 127.0.0.1, fake rooms and voice runners.
 - Commit messages are plain sentences in the imperative mood, one change per commit.
+- Merge a pull request only when every check is green: the repository does not enforce it.
 - This repository is public. Never commit credentials, filled `.env` files, customer data, phone numbers, internal
   hostnames, personal paths or tooling names. Configuration examples use empty values.
 - Name no outside product or person as a source or inspiration. Nomi, Chert, LiveKit and OpenAI appear only as the

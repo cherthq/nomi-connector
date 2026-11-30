@@ -29,6 +29,7 @@
     "@types/node": "24.13.6",
     "@types/pg": "8.23.1",
     "@types/ws": "8.18.1",
+    "tsx": "4.23.15",
     "typescript": "6.0.2",
     "vitest": "5.1.2"
   },
