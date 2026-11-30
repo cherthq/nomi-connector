@@ -1,8 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { randomBytes } from 'node:crypto';
-import { ChertError, type ChertControl, type SharedMessage } from '../src/chert/control.js';
+import { CHERT_MAX_TEXT, ChertError, type ChertControl, type SharedMessage } from '../src/chert/control.js';
 import { Companions } from '../src/core/companion.js';
-import { MessageLoop, recoverInterrupted, MAX_QUEUE_AGE_MS, type MessageLoopDeps } from '../src/core/messages.js';
+import { MessageLoop, recoverInterrupted, splitReply, MAX_QUEUE_AGE_MS, MAX_REPLY_PARTS, POLL_FAST_MS, type MessageLoopDeps } from '../src/core/messages.js';
 import { Secrets } from '../src/core/secrets.js';
 import { createLogger } from '../src/log.js';
 import { NomiError, type NomiClient } from '../src/nomi/client.js';
@@ -17,7 +17,12 @@ const T0 = Date.parse('2026-11-30T10:00:00Z');
 
 interface Sent { recipient: string; text: string; key: string }
 
-function harness(options: { chat?: (text: string) => Promise<string>; send?: (sent: Sent) => Promise<{ id: string; state: string }> } = {}) {
+function harness(options: {
+  chat?: (text: string) => Promise<string>;
+  send?: (sent: Sent) => Promise<{ id: string; state: string }>;
+  list?: () => Promise<SharedMessage[]>;
+  random?: () => number;
+} = {}) {
   const store = new MemoryStore();
   const sealer = new Sealer(new Map([[1, randomBytes(32)]]));
   const secrets = new Secrets(store, sealer);
@@ -29,8 +34,9 @@ function harness(options: { chat?: (text: string) => Promise<string>; send?: (se
   const asked: string[] = [];
   const changed: string[] = [];
   const paired: string[] = [];
+  let reads = 0;
   const control = {
-    async listSharedMessages() { return list; },
+    async listSharedMessages() { reads += 1; return options.list ? options.list() : list; },
     async sendSharedMessage(_key: string, _project: string, input: { lineId: string; recipient: string; text: string }, key: string) {
       const entry = { recipient: input.recipient, text: input.text, key };
       if (options.send) return options.send(entry).then(r => { sent.push(entry); return r; });
@@ -51,6 +57,7 @@ function harness(options: { chat?: (text: string) => Promise<string>; send?: (se
     tryPair: async (_id, message) => { paired.push(message.text ?? ''); return message.text === 'PAIR42'; },
     bindingChanged: id => changed.push(id),
     now: () => now,
+    random: options.random ?? (() => 0.5),
     publicOrigin: 'https://nomi.example',
   };
   async function readyBinding(state: Binding['state'] = 'ready'): Promise<Binding> {
@@ -69,6 +76,7 @@ function harness(options: { chat?: (text: string) => Promise<string>; send?: (se
     store, secrets, companions, deps, logs, sent, asked, changed, paired, readyBinding, inbound,
     setList(items: SharedMessage[]) { list = items; },
     advance(ms: number) { now += ms; },
+    get reads() { return reads; },
   };
 }
 
@@ -260,6 +268,21 @@ describe('iMessage loop', () => {
     expect(await h.store.getInbound(binding.id, 'p1')).toBeUndefined();
   });
 
+  it('fails a journal row that cannot be opened instead of letting it block every later text', async () => {
+    const h = harness();
+    const binding = await h.readyBinding();
+    const row = { bindingId: binding.id, replyChertId: null, replyChertState: null, outcome: null, attempts: 0, notBefore: null };
+    await h.store.insertInbound({ ...row, chertMessageId: 'bad-text', chertCreatedAt: new Date(T0), state: 'queued', textSealed: 'v1.broken', replySealed: null });
+    await h.store.insertInbound({ ...row, chertMessageId: 'bad-reply', chertCreatedAt: new Date(T0 + 1), state: 'reply_pending', textSealed: null, replySealed: 'v1.broken' });
+    h.setList([h.inbound('good', 'still here', T0 + 2)]);
+    await new MessageLoop(h.deps, binding).pollOnce();
+    expect(await h.store.getInbound(binding.id, 'bad-text')).toMatchObject({ state: 'failed', outcome: 'unreadable', textSealed: null });
+    expect(await h.store.getInbound(binding.id, 'bad-reply')).toMatchObject({ state: 'failed', outcome: 'unreadable', replySealed: null });
+    expect(h.asked).toEqual(['still here']);
+    expect(h.sent.map(s => s.text)).toEqual(['reply to still here']);
+    expect(h.logs.filter(l => l.includes('"journal_unreadable"'))).toHaveLength(2);
+  });
+
   it('writes no credential, phone number or message text to the log', async () => {
     const h = harness();
     const binding = await h.readyBinding();
@@ -270,5 +293,308 @@ describe('iMessage loop', () => {
     expect(all).not.toContain(PHONE);
     expect(all).not.toContain('secret words');
     expect(all).not.toContain('reply to');
+  });
+});
+
+describe('poll cadence', () => {
+  afterEach(() => { vi.useRealTimers(); });
+  const fakeTimers = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+  it('polls fast after a text or a reply and slows down as the binding stays quiet', async () => {
+    fakeTimers();
+    const h = harness();
+    const binding = await h.readyBinding();
+    const loop = new MessageLoop(h.deps, binding);
+    loop.start(2_000);
+    expect(loop.pollDelayMs()).toBe(2_000);
+    h.setList([h.inbound('m1', 'hi', T0)]);
+    await loop.pollOnce();
+    expect(loop.pollDelayMs()).toBe(POLL_FAST_MS);
+    h.advance(2 * 60_000);
+    expect(loop.pollDelayMs()).toBe(2_000);
+    h.advance(3 * 60_000);
+    expect(loop.pollDelayMs()).toBe(5_000);
+    h.advance(55 * 60_000);
+    expect(loop.pollDelayMs()).toBe(10_000);
+    h.setList([h.inbound('m2', 'back again', T0 + 60 * 60_000)]);
+    await loop.pollOnce();
+    expect(loop.pollDelayMs()).toBe(POLL_FAST_MS);
+    loop.stop();
+  });
+
+  it('stays fast while a setup waits for its pairing text, and is never slower than the configured interval', async () => {
+    fakeTimers();
+    const h = harness();
+    const setup = new MessageLoop(h.deps, await h.readyBinding('setup'));
+    setup.start(2_000);
+    h.advance(3 * 60 * 60_000);
+    expect(setup.pollDelayMs()).toBe(POLL_FAST_MS);
+    setup.stop();
+    const ready = new MessageLoop(h.deps, await h.readyBinding());
+    ready.start(500);
+    expect(ready.pollDelayMs()).toBe(500);
+    await ready.pollOnce();
+    h.advance(3 * 60 * 60_000);
+    expect(ready.pollDelayMs()).toBe(10_000);
+    ready.stop();
+  });
+
+  it('reads on its own timer, spreads the first read, and keeps reading while Nomi answers', async () => {
+    fakeTimers();
+    let answer!: () => void;
+    const h = harness({ random: () => 0.25, chat: text => new Promise(resolve => { answer = () => resolve(`r:${text}`); }) });
+    const binding = await h.readyBinding();
+    const loop = new MessageLoop(h.deps, binding);
+    loop.start(2_000);
+    await vi.advanceTimersByTimeAsync(499);
+    expect(h.reads).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.reads).toBe(1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(h.reads).toBe(2);
+    h.setList([h.inbound('m1', 'first', T0)]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(h.reads).toBe(3);
+    expect(h.asked).toEqual(['first']);
+    h.setList([h.inbound('m2', 'second', T0 + 1), h.inbound('m1', 'first', T0)]);
+    await vi.advanceTimersByTimeAsync(POLL_FAST_MS);
+    expect(h.reads).toBe(4);
+    expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ state: 'nomi_pending' });
+    expect(await h.store.getInbound(binding.id, 'm2')).toMatchObject({ state: 'queued' });
+    answer();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.asked).toEqual(['first', 'second']);
+    answer();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.sent.map(s => s.text)).toEqual(['r:first', 'r:second']);
+    loop.stop();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.reads).toBe(4);
+  });
+});
+
+describe('gentle with Chert', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('backs off with jitter while the list read fails, and returns to the normal cadence after a success', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let failure: ChertError | undefined = new ChertError('server', 503, undefined);
+    const randoms = [0.5, 0, 0.999, 0.5, 0.5, 0.5, 0.5];
+    const h = harness({ random: () => randoms.shift() ?? 0.5, list: async () => { if (failure) throw failure; return []; } });
+    const binding = await h.readyBinding();
+    const loop = new MessageLoop(h.deps, binding);
+    loop.start(2_000);
+    const delays: number[] = [];
+    for (let i = 0; i < 6; i += 1) { await loop.pollOnce(); delays.push(loop.pollDelayMs()); }
+    expect(delays).toEqual([2_000, 7_996, 12_000, 24_000, 45_000, 45_000]);
+    expect(h.logs.filter(l => l.includes('"chert_read_failed"'))).toHaveLength(6);
+    failure = undefined;
+    await loop.pollOnce();
+    expect(loop.pollDelayMs()).toBe(2_000);
+    expect(h.logs.join('\n')).toMatch(/"chert_read_recovered".*"failures":6/);
+    loop.stop();
+  });
+
+  it('reads a failing list a handful of times a minute instead of every tick', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const h = harness({ random: () => 0.5, list: async () => { throw new ChertError('rate_limited', 429, undefined); } });
+    const loop = new MessageLoop(h.deps, await h.readyBinding('setup'));
+    loop.start(2_000);
+    await vi.advanceTimersByTimeAsync(60_000);
+    // At 0.5 s, 3.5 s, 9.5 s, 21.5 s and 45.5 s: five reads, where a fast setup cadence would have made sixty.
+    expect(h.reads).toBe(5);
+    loop.stop();
+  });
+
+  it('waits at least as long as Chert asks with Retry-After, for the list and for a reply', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let limited = true;
+    const h = harness({
+      list: async () => { throw new ChertError('rate_limited', 429, undefined, 30_000); },
+      send: async () => { if (limited) { limited = false; throw new ChertError('rate_limited', 429, undefined, 20_000); } return { id: 'out', state: 'pending' }; },
+    });
+    const binding = await h.readyBinding();
+    const loop = new MessageLoop(h.deps, binding);
+    loop.start(2_000);
+    await loop.pollOnce();
+    expect(loop.pollDelayMs()).toBe(30_000);
+    loop.stop();
+
+    const sender = new MessageLoop({ ...h.deps, control: { ...h.deps.control, listSharedMessages: async () => [h.inbound('m1', 'hi', T0)] } as unknown as typeof h.deps.control }, binding);
+    await sender.pollOnce();
+    expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ state: 'reply_pending', notBefore: new Date(T0 + 20_000) });
+    sender.stop();
+  });
+});
+
+describe('delivery states', () => {
+  it('reads Chert\'s state of a sent reply back into the journal, and never sends again because of it', async () => {
+    const h = harness();
+    const binding = await h.readyBinding();
+    const text = h.inbound('m1', 'hi', T0);
+    h.setList([text]);
+    const loop = new MessageLoop(h.deps, binding);
+    await loop.pollOnce();
+    expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ state: 'replied', replyChertId: 'out-1', replyChertState: 'pending' });
+    const outbound = (state: string) => h.inbound('out-1', 'reply to hi', T0 + 5, { direction: 'outbound', state });
+    for (const [state, expected] of [['dispatching', 'dispatching'], ['unknown', 'unknown'], ['pending', 'unknown'], ['sent', 'sent']] as const) {
+      h.setList([outbound(state), text]);
+      await loop.pollOnce();
+      expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ state: 'replied', replyChertState: expected });
+    }
+    expect(h.sent).toHaveLength(1);
+    expect(h.asked).toHaveLength(1);
+    expect(h.logs.join('\n')).toMatch(/"reply_state".*"state":"unknown"/);
+  });
+
+  it('looks a state up only when it changed, and ignores outbound texts that are not replies', async () => {
+    const h = harness();
+    const binding = await h.readyBinding();
+    let lookups = 0;
+    const find = h.store.findInboundByReply.bind(h.store);
+    h.store.findInboundByReply = async (...args) => { lookups += 1; return find(...args); };
+    h.setList([h.inbound('m1', 'hi', T0)]);
+    const loop = new MessageLoop(h.deps, binding);
+    await loop.pollOnce();
+    h.setList([
+      h.inbound('notice-x', 'Chert: a notice', T0 + 3, { direction: 'outbound', state: 'sent' }),
+      h.inbound('out-1', 'reply to hi', T0 + 5, { direction: 'outbound', state: 'sent' }),
+      h.inbound('m1', 'hi', T0),
+    ]);
+    await loop.pollOnce();
+    await loop.pollOnce();
+    await loop.pollOnce();
+    expect(lookups).toBe(2);
+    expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ replyChertState: 'sent' });
+    expect(h.sent).toHaveLength(1);
+  });
+});
+
+describe('connector notices', () => {
+  it('sends one notice of a kind per binding in 30 minutes, and records later cases without a text', async () => {
+    const h = harness({ chat: async () => { throw new NomiError('quota_exhausted', 'LimitExceeded', 400); } });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'one', T0), h.inbound('m2', 'two', T0 + 1)]);
+    const loop = new MessageLoop(h.deps, binding);
+    await loop.pollOnce();
+    h.advance(29 * 60_000);
+    h.setList([h.inbound('m3', 'three', T0 + 29 * 60_000)]);
+    await loop.pollOnce();
+    expect(h.asked).toEqual(['one', 'two', 'three']);
+    for (const id of ['m1', 'm2', 'm3']) expect(await h.store.getInbound(binding.id, id)).toMatchObject({ state: 'failed', outcome: 'nomi_quota' });
+    expect(h.sent.map(s => s.key)).toEqual([`nomi-notice-${binding.id}-m1`]);
+    expect(h.logs.filter(l => l.includes('"notice_held"'))).toHaveLength(2);
+    expect(h.logs.join('\n')).toMatch(/"notice_held".*"kind":"quota"/);
+
+    h.advance(60_001);
+    h.setList([h.inbound('m4', 'four', T0 + 30 * 60_000 + 1)]);
+    await loop.pollOnce();
+    expect(h.sent.map(s => s.key)).toEqual([`nomi-notice-${binding.id}-m1`, `nomi-notice-${binding.id}-m4`]);
+    expect(h.sent[1]!.text).toMatch(/^Chert: .*today's message limit/);
+  });
+
+  it('keeps kinds apart: a different kind of trouble still gets its own notice', async () => {
+    const h = harness({ chat: async text => { throw new NomiError(text === 'long' ? 'too_long' : 'no_reply', undefined, 400); } });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'a', T0), h.inbound('m2', 'long', T0 + 1), h.inbound('m3', 'b', T0 + 2), h.inbound('m4', 'long', T0 + 3)]);
+    await new MessageLoop(h.deps, binding).pollOnce();
+    expect(h.sent.map(s => s.key)).toEqual([`nomi-notice-${binding.id}-m1`, `nomi-notice-${binding.id}-m2`]);
+    expect(h.sent.map(s => s.text)).toEqual([expect.stringMatching(/did not answer in time/), expect.stringMatching(/too long for Nomi/)]);
+  });
+
+  it('lets the next case notify when Chert refused the notice', async () => {
+    let refuse = true;
+    const h = harness({
+      chat: async () => { throw new NomiError('quota_exhausted', 'LimitExceeded', 400); },
+      send: async () => { if (refuse) { refuse = false; throw new ChertError('rate_limited', 429, undefined); } return { id: 'n', state: 'pending' }; },
+    });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'one', T0), h.inbound('m2', 'two', T0 + 1)]);
+    await new MessageLoop(h.deps, binding).pollOnce();
+    expect(h.sent.map(s => s.key)).toEqual([`nomi-notice-${binding.id}-m2`]);
+  });
+});
+
+/** Sentences of ten tagged words, so a word cut in two would not match any word of the original. */
+function prose(sentences: number, tag: string): string {
+  return Array.from({ length: sentences }, (_, s) => `${Array.from({ length: 10 }, (_, w) => `${tag}${s}w${w}`).join(' ')}.`).join(' ');
+}
+
+describe('long replies', () => {
+  it('keeps a reply within Chert\'s limit as it is', () => {
+    expect(splitReply('short reply')).toEqual(['short reply']);
+    const exact = `${'a'.repeat(CHERT_MAX_TEXT - 1)}.`;
+    expect(splitReply(exact)).toEqual([exact]);
+  });
+
+  it('splits at paragraph breaks first, then at sentence ends', () => {
+    const paragraphs = [prose(40, 'a'), prose(40, 'b'), prose(40, 'c')];
+    expect(paragraphs.every(p => p.length > 2000 && p.length < CHERT_MAX_TEXT)).toBe(true);
+    expect(splitReply(paragraphs.join('\n\n'))).toEqual(paragraphs);
+
+    const flat = prose(130, 'd');
+    expect(flat.length).toBeGreaterThan(2 * CHERT_MAX_TEXT);
+    const parts = splitReply(flat);
+    expect(parts).toHaveLength(3);
+    for (const part of parts) {
+      expect(part.length).toBeLessThanOrEqual(CHERT_MAX_TEXT);
+      expect(part.endsWith('.')).toBe(true);
+    }
+    expect(parts.join(' ')).toBe(flat);
+  });
+
+  it('never cuts a word, and ends a reply too long for three texts at a word with a mark', () => {
+    const original = prose(300, 'e');
+    const words = new Set(original.split(' ').map(w => w.replace(/\.$/, '')));
+    const parts = splitReply(original);
+    expect(parts).toHaveLength(MAX_REPLY_PARTS);
+    for (const part of parts) {
+      expect(part.length).toBeLessThanOrEqual(CHERT_MAX_TEXT);
+      for (const word of part.replace(/…$/, '').split(' ')) expect(words.has(word.replace(/\.$/, ''))).toBe(true);
+    }
+    expect(parts[2]!.endsWith('…')).toBe(true);
+  });
+
+  it('cuts text without spaces at the limit but never inside a surrogate pair', () => {
+    const text = `${'x'.repeat(CHERT_MAX_TEXT - 1)}\u{1F600}${'y'.repeat(10)}`;
+    const parts = splitReply(text);
+    expect(parts).toEqual(['x'.repeat(CHERT_MAX_TEXT - 1), `\u{1F600}${'y'.repeat(10)}`]);
+  });
+
+  it('sends a long Nomi reply as up to three texts in order, with keys derived from the reply key', async () => {
+    const paragraphs = [prose(40, 'a'), prose(40, 'b'), prose(40, 'c')];
+    const h = harness({ chat: async () => paragraphs.join('\n\n') });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'tell me everything', T0)]);
+    await new MessageLoop(h.deps, binding).pollOnce();
+    const base = `nomi-reply-${binding.id}-m1`;
+    expect(h.sent).toEqual(paragraphs.map((text, i) => ({ recipient: PHONE, text, key: `${base}-${i + 1}` })));
+    expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ state: 'replied', replySealed: null, replyChertId: 'out-3' });
+  });
+
+  it('retries a lost part with the same keys, in order, and asks Nomi only once', async () => {
+    const paragraphs = [prose(40, 'a'), prose(40, 'b')];
+    const keys: string[] = [];
+    let failSecond = true;
+    const h = harness({
+      chat: async () => paragraphs.join('\n\n'),
+      send: async sent => {
+        keys.push(sent.key);
+        if (failSecond && sent.key.endsWith('-2')) { failSecond = false; throw new ChertError('network', undefined, undefined); }
+        return { id: `id${sent.key.slice(-2)}`, state: 'pending' };
+      },
+    });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'go on', T0)]);
+    const loop = new MessageLoop(h.deps, binding);
+    await loop.pollOnce();
+    expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ state: 'reply_pending', attempts: 1 });
+    h.advance(2_000);
+    await loop.drain();
+    loop.stop();
+    const base = `nomi-reply-${binding.id}-m1`;
+    expect(keys).toEqual([`${base}-1`, `${base}-2`, `${base}-1`, `${base}-2`]);
+    expect(h.asked).toHaveLength(1);
+    expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ state: 'replied', replyChertId: 'id-2' });
   });
 });

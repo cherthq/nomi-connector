@@ -29,8 +29,11 @@ Nomi.
 | FaceTime Audio | The owner's speech, then speech to text, then the same Nomi main chat, then text to speech in the call |
 
 - **Texts.** Shared and trial lines have no iMessage webhook, so the connector reads the line's newest messages every
-  two seconds and answers each new text from the paired phone, in order, one at a time. Every text is journaled, so a
+  second while a conversation is going, every few seconds as it goes quiet and every ten seconds after an hour of
+  quiet, and answers each new text from the paired phone, in order, one at a time. Every text is journaled, so a
   restart never sends a text to Nomi twice, and every reply is sent with an idempotency key, so it is never sent twice.
+  A reply longer than one text goes as up to three texts split between sentences. The connector tells the person about
+  each kind of trouble (Nomi busy, a daily limit, a text too long) at most once in 30 minutes.
 - **Calls.** The connector holds the project's connector binding over Chert's relay, as `chert dev` does. It accepts a
   call only from the paired phone, opens a LiveKit room, and runs a speech session in it. It greets when Chert reports
   that FaceTime is ready, in a voice clearly identified as the connector's voice, not Nomi's own voice.

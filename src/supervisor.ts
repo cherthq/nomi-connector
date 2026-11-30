@@ -11,6 +11,7 @@ export interface Holder {
 export interface SupervisorDeps {
   store: Store;
   log: Logger;
+  /** The normal interval between reads of Chert's list; each loop adapts its own cadence around it. */
   pollIntervalMs: number;
   messageLoop(binding: Binding): MessageLoop;
   /** The call holder for a ready binding, or undefined when FaceTime is not available for it. */
@@ -28,11 +29,11 @@ interface Running {
 
 /**
  * Keeps one message loop for each binding in setup or ready, and one line holder for each ready binding with calls.
- * Work stops as soon as a binding leaves those states (needs attention, disconnected).
+ * Work stops as soon as a binding leaves those states (needs attention, disconnected). Each loop reads Chert on its own
+ * timer, fast while its conversation is active and slower while it is quiet.
  */
 export class Supervisor {
   private readonly running = new Map<string, Running>();
-  private pollTimer: ReturnType<typeof setInterval> | undefined;
   private reconcileTimer: ReturnType<typeof setInterval> | undefined;
   private reconciling: Promise<void> | undefined;
   private again = false;
@@ -42,7 +43,6 @@ export class Supervisor {
 
   async start(): Promise<void> {
     await this.reconcile();
-    this.pollTimer = setInterval(() => this.pollAll(), this.deps.pollIntervalMs);
     // Often enough that a new setup starts polling for its pairing text within seconds; one small read each time.
     this.reconcileTimer = setInterval(() => void this.reconcile(), this.deps.reconcileMs ?? 3_000);
   }
@@ -82,7 +82,10 @@ export class Supervisor {
       wanted.add(binding.id);
       const running = this.running.get(binding.id) ?? {};
       this.running.set(binding.id, running);
-      if (wantLoop && !running.loop) running.loop = this.deps.messageLoop(binding);
+      if (wantLoop && !running.loop) {
+        running.loop = this.deps.messageLoop(binding);
+        running.loop.start(this.deps.pollIntervalMs);
+      }
       if (!wantLoop && running.loop) { running.loop.stop(); delete running.loop; }
       const holderKey = wantHolder ? `${binding.connectorBindingId}` : undefined;
       if (running.holder && running.holderKey !== holderKey) {
@@ -106,16 +109,9 @@ export class Supervisor {
     }
   }
 
-  private pollAll(): void {
-    for (const [id, running] of this.running) {
-      running.loop?.pollOnce().catch(error => this.deps.log.error('poll_failed', { binding_id: id, error }));
-    }
-  }
-
   /** Stops every loop and closes every relay socket at once (SIGTERM). */
   async stop(): Promise<void> {
     this.stopped = true;
-    clearInterval(this.pollTimer);
     clearInterval(this.reconcileTimer);
     await Promise.allSettled([...this.running.values()].map(async running => {
       running.loop?.stop();

@@ -84,6 +84,23 @@ const MIGRATIONS: { version: number; sql: string }[] = [
     version: 2,
     sql: 'alter table setup_sessions add column if not exists onboarding_sealed text',
   },
+  {
+    version: 3,
+    // When the connector last texted a binding's owner a notice of each kind, so the same trouble is told once a while.
+    sql: `
+      create table if not exists binding_notices (
+        binding_id uuid not null references bindings(id),
+        kind text not null,
+        sent_at timestamptz not null,
+        primary key (binding_id, kind)
+      );
+    `,
+  },
+  {
+    version: 4,
+    // Delivery states in Chert's message list are matched to the journal by the reply's Chert id.
+    sql: 'create index if not exists inbound_by_reply on inbound_messages (binding_id, reply_chert_id) where reply_chert_id is not null',
+  },
 ];
 
 const BINDING_COLUMNS: Record<keyof BindingPatch, string> = {
@@ -266,6 +283,25 @@ export class PostgresStore implements Store {
   async listInboundInState(state: InboundState): Promise<InboundMessage[]> {
     const { rows } = await this.pool.query('select * from inbound_messages where state = $1 order by chert_created_at', [state]);
     return rows.map(toInbound);
+  }
+
+  async findInboundByReply(bindingId: string, replyChertId: string): Promise<InboundMessage | undefined> {
+    const { rows } = await this.pool.query(
+      'select * from inbound_messages where binding_id = $1 and reply_chert_id = $2 limit 1', [bindingId, replyChertId]);
+    return rows[0] ? toInbound(rows[0]) : undefined;
+  }
+
+  async claimNotice(bindingId: string, kind: string, at: Date, quietSince: Date): Promise<boolean> {
+    // One statement, so two claims at once cannot both win: the update applies only when the last notice is old enough.
+    const { rowCount } = await this.pool.query(
+      `insert into binding_notices as n (binding_id, kind, sent_at) values ($1, $2, $3)
+       on conflict (binding_id, kind) do update set sent_at = excluded.sent_at where n.sent_at <= $4`,
+      [bindingId, kind, at, quietSince]);
+    return rowCount === 1;
+  }
+
+  async releaseNotice(bindingId: string, kind: string, at: Date): Promise<void> {
+    await this.pool.query('delete from binding_notices where binding_id = $1 and kind = $2 and sent_at = $3', [bindingId, kind, at]);
   }
 
   async upsertCall(record: CallRecord): Promise<void> {
