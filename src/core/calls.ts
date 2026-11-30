@@ -27,7 +27,7 @@ import type { Secrets } from './secrets.js';
 
 /** The binding's Nomi, opened with the person's key. */
 export interface NomiLink {
-  client: Pick<NomiClient, 'chat'>;
+  client: Pick<NomiClient, 'chat' | 'getNomi'>;
   nomiId: string;
   nomiName: string | null;
 }
@@ -43,6 +43,8 @@ export interface LineHolderOptions {
   expiryGraceMs?: number;
   /** When Chert's call state cannot be read: how long after the bridge joins the greeting is said anyway. */
   unsignalledGreetingDelayMs?: number;
+  /** How long the Nomi's profile (its gender, for the call voice) is used before it is read again. */
+  profileTtlMs?: number;
   relay?: Pick<RelayOptions, 'welcomeTimeoutMs' | 'freshnessMs' | 'backoffMs' | 'stableMs'>;
 }
 
@@ -87,6 +89,9 @@ interface LiveCall {
 
 interface Settled { digest: string; decision: Decision; ended: boolean }
 
+/** What the call voice needs from the Nomi's profile, and when it was read. */
+interface Profile { nomiId: string; gender: string | null; readAt: number }
+
 interface LineHolderEvents {
   /** The binding needs the person: its line was taken, or a credential stopped working. */
   attention: [AttentionReason];
@@ -94,6 +99,7 @@ interface LineHolderEvents {
 
 const PREPARE_MARGIN_MS = 250;
 const SETTLED_LIMIT = 64;
+const PROFILE_TTL_MS = 10 * 60_000;
 
 export class LineHolder extends EventEmitter<LineHolderEvents> {
   private relay: RelayConnection | undefined;
@@ -106,6 +112,8 @@ export class LineHolder extends EventEmitter<LineHolderEvents> {
   /** Call record writes, in order: a late write never lands after a newer one. */
   private records: Promise<void> = Promise.resolve();
   private readonly told = new Set<AttentionReason>();
+  private profile: Profile | undefined;
+  private profileRead: Promise<void> | undefined;
   private readonly clock: Clock;
   private readonly bindingId: string;
 
@@ -129,6 +137,8 @@ export class LineHolder extends EventEmitter<LineHolderEvents> {
     }
     await this.closeLeftoverCalls();
     void this.deps.voice.prewarm().catch(() => this.log('warn', 'voice_prewarm_failed'));
+    // Read ahead, so the first call already speaks in the companion's voice.
+    void this.deps.nomiFor(this.bindingId).then(link => { if (link) this.companionGender(link); }, () => undefined);
     if (!this.running) return;
     const relay = new RelayConnection({
       origin: this.deps.config.relayOrigin, credential, scope: scope.data, log: this.deps.log, bindingId: this.bindingId,
@@ -249,6 +259,7 @@ export class LineHolder extends EventEmitter<LineHolderEvents> {
       call.voice = this.deps.voice.start({
         callId: call.callId, livekitUrl: this.deps.rooms.livekitUrl, agentToken: agent.token, bridgeIdentity: bridge.identity,
         greeting: greetingFor(link.nomiName ?? this.deps.binding.nomiName), reply: this.replyFor(call, link),
+        companionGender: this.companionGender(link),
       });
       await within(call.voice.joined);
       budget.assert(true);
@@ -292,6 +303,23 @@ export class LineHolder extends EventEmitter<LineHolderEvents> {
         throw error;
       }
     });
+  }
+
+  /**
+   * The Nomi's gender for the call voice, from memory. The profile is read once per binding and again after a while; a
+   * call never waits for it and speaks in the default voice until it is known. A failed read changes nothing else: the
+   * voice is not a reason to bother the person.
+   */
+  private companionGender(link: NomiLink): string | null | undefined {
+    const known = this.profile?.nomiId === link.nomiId ? this.profile : undefined;
+    const ttl = this.deps.options?.profileTtlMs ?? PROFILE_TTL_MS;
+    if ((!known || this.clock.mono() - known.readAt >= ttl) && !this.profileRead) {
+      this.profileRead = link.client.getNomi(link.nomiId).then(
+        nomi => { this.profile = { nomiId: link.nomiId, gender: nomi.gender ?? null, readAt: this.clock.mono() }; },
+        (error: unknown) => this.log('warn', 'nomi_profile_unavailable', { kind: error instanceof NomiError ? error.kind : 'unknown' }),
+      ).finally(() => { this.profileRead = undefined; });
+    }
+    return known?.gender;
   }
 
   // After the accept.

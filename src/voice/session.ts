@@ -8,6 +8,7 @@ import { CallMetrics } from './metrics.js';
 import { PreparedSpeech } from './prepared.js';
 import { StreamingSpeech, openaiSpeechTransport, type SpeechTransport } from './tts.js';
 import { answerTurn } from './turn.js';
+import { GENDER_VOICES, voiceFor, type CompanionGender } from './voices.js';
 
 /**
  * The voice side of one call, run in this process: the connector's agent joins the call's room with its own token, hears
@@ -28,6 +29,8 @@ export interface VoiceCallSpec {
   bridgeIdentity: string;
   /** Said once on `greet()`. Its audio is made at once, so it is ready by then. */
   greeting: string;
+  /** The companion's gender from its Nomi profile, when known: the call speaks in a voice that suits it. */
+  companionGender?: string | null;
   /** Sends one caller turn to Nomi and returns its reply; throws a NomiError when there is none. */
   reply(text: string): Promise<string>;
 }
@@ -57,7 +60,10 @@ export interface VoiceSettings {
   openaiApiKey: string;
   sttModel: string;
   ttsModel: string;
+  /** The voice when the companion's gender is unknown. */
   ttsVoice: string;
+  /** Voices by the companion's gender; each one left out uses GENDER_VOICES. */
+  genderVoices?: Partial<Record<CompanionGender, string>>;
   thinkingCueMs: number;
   /** Stream the caller's audio to the transcription service as it is spoken, instead of one request per finished segment. */
   sttStreaming?: boolean;
@@ -96,7 +102,12 @@ export class LiveKitVoice implements VoiceRunner {
   }
 
   start(spec: VoiceCallSpec): VoiceCall {
-    return new LiveKitVoiceCall(spec, this.settings, this.speech, this.log);
+    return new LiveKitVoiceCall(spec, this.settings, this.voiceFor(spec.companionGender), this.speech, this.log);
+  }
+
+  /** The voice a call with this companion speaks in. */
+  voiceFor(gender: string | null | undefined): string {
+    return voiceFor(gender, this.settings.ttsVoice, { ...GENDER_VOICES, ...this.settings.genderVoices });
   }
 }
 
@@ -172,10 +183,10 @@ class LiveKitVoiceCall implements VoiceCall {
   private readonly greetingAudio: PreparedSpeech;
 
   constructor(
-    private readonly spec: VoiceCallSpec, private readonly settings: VoiceSettings, transport: SpeechTransport,
+    private readonly spec: VoiceCallSpec, private readonly settings: VoiceSettings, voice: string, transport: SpeechTransport,
     private readonly log: Logger,
   ) {
-    this.speech = new StreamingSpeech({ transport, model: settings.ttsModel, voice: settings.ttsVoice });
+    this.speech = new StreamingSpeech({ transport, model: settings.ttsModel, voice });
     // Made while the call is prepared and the bridge connects, so it plays at once on `bridge_ready`.
     this.greetingAudio = new PreparedSpeech(this.speech.synthesize(spec.greeting), { firstFrameMs: GREETING_FIRST_FRAME_MS });
     this.ended = new Promise(resolve => { this.resolveEnded = resolve; });

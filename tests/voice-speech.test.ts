@@ -6,6 +6,7 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { PreparedSpeech, type SpeechSource } from '../src/voice/prepared.js';
 import { quietVoiceLogs } from '../src/voice/session.js';
 import { SPEECH_SAMPLE_RATE, StreamingSpeech, openaiSpeechTransport, type SpeechRequest, type SpeechResponse, type SpeechTransport } from '../src/voice/tts.js';
+import { GENDER_VOICES, genderOf, voiceFor } from '../src/voice/voices.js';
 
 beforeAll(() => quietVoiceLogs());
 
@@ -239,5 +240,30 @@ describe('speech prepared ahead', () => {
     const prepared = new PreparedSpeech(source, { firstFrameMs: 1000 });
     prepared.close();
     expect(source.closed).toBe(true);
+  });
+});
+
+describe('the call voice', () => {
+  it('reads the genders the Nomi API gives, in any spelling', () => {
+    expect(genderOf('Female')).toBe('female');
+    expect(genderOf('Male')).toBe('male');
+    expect(genderOf('Non Binary')).toBe('non_binary');
+    expect(genderOf('non-binary')).toBe('non_binary');
+    expect(genderOf('Other')).toBeUndefined();
+    expect(genderOf(null)).toBeUndefined();
+  });
+
+  it('picks a stock voice by gender and the default when the gender is unknown', () => {
+    expect(voiceFor('Female', 'verse')).toBe(GENDER_VOICES.female);
+    expect(voiceFor('Male', 'verse')).toBe(GENDER_VOICES.male);
+    expect(voiceFor('Non Binary', 'verse')).toBe(GENDER_VOICES.non_binary);
+    expect(voiceFor(undefined, 'verse')).toBe('verse');
+    expect(voiceFor('Other', 'verse')).toBe('verse');
+    expect(new Set(Object.values(GENDER_VOICES)).size).toBe(3);
+  });
+
+  it('takes a configured voice for a gender, and the default for a gender left out', () => {
+    expect(voiceFor('Male', 'verse', { male: 'onyx' })).toBe('onyx');
+    expect(voiceFor('Female', 'verse', { male: 'onyx' })).toBe('verse');
   });
 });
