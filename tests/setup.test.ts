@@ -122,6 +122,27 @@ describe('sign in with Chert', () => {
   });
 });
 
+describe('abandoned setups', () => {
+  it('closes a setup Chert never approved after an hour, and an approved one after a day', async () => {
+    const h = harness();
+    const unapproved = await h.setup.startSignIn(undefined);
+    const approved = await signedIn(h);
+    const touched = Math.max(...await Promise.all([unapproved, approved].map(async s => (await h.store.getBinding(s.bindingId))!.updatedAt.getTime())));
+    h.clock.t = touched + 59 * 60_000;
+    expect(await h.setup.sweepAbandoned()).toBe(0);
+    h.clock.t = touched + 60 * 60_000;
+    expect(await h.setup.sweepAbandoned()).toBe(1);
+    expect((await h.store.getBinding(unapproved.bindingId))!.state).toBe('disconnected');
+    expect(await h.store.getBinding(approved.bindingId)).toMatchObject({ state: 'setup', chertProjectId: PROJECT });
+    h.clock.t = touched + 24 * 60 * 60_000 - 1;
+    expect(await h.setup.sweepAbandoned()).toBe(0);
+    h.clock.t = touched + 24 * 60 * 60_000;
+    expect(await h.setup.sweepAbandoned()).toBe(1);
+    expect((await h.store.getBinding(approved.bindingId))!.state).toBe('disconnected');
+    expect(await h.store.getSecret(approved.bindingId, 'chert_login')).toBeUndefined();
+  });
+});
+
 describe('keys and the Nomi choice', () => {
   it('refuses a malformed, a wrong and a read-only Chert API key, and keeps none of them', async () => {
     const h = harness();

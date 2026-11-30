@@ -19,6 +19,10 @@ import type { Secrets } from './secrets.js';
  */
 
 export const SETUP_IDLE_MS = 60 * 60_000;
+/** A setup that Chert never approved is closed after this long untouched; anyone can start one without signing in. */
+export const UNAPPROVED_SETUP_MS = 60 * 60_000;
+/** Any other setup is closed after this long untouched. */
+export const ABANDONED_SETUP_MS = 24 * 60 * 60_000;
 export const STATUS_SESSION_MS = 30 * 24 * 60 * 60_000;
 export const PAIRING_TTL_MS = 15 * 60_000;
 /** No 0, O, 1, I or L: nothing a person can misread when typing it on a phone. */
@@ -529,9 +533,13 @@ export class SetupService {
     });
   }
 
-  /** Abandons setups untouched for `maxAgeMs` (lost browsers). Returns how many. Safe to call on a timer. */
-  async sweepAbandoned(maxAgeMs = 24 * 60 * 60_000): Promise<number> {
-    const stale = (await this.deps.store.listBindings(['setup'])).filter(b => this.now() - b.updatedAt.getTime() >= maxAgeMs);
+  /**
+   * Abandons setups untouched for a while (lost browsers): one Chert never approved (no project) after
+   * `unapprovedMs`, any other after `maxAgeMs`. Returns how many. Safe to call on a timer.
+   */
+  async sweepAbandoned(maxAgeMs = ABANDONED_SETUP_MS, unapprovedMs = UNAPPROVED_SETUP_MS): Promise<number> {
+    const stale = (await this.deps.store.listBindings(['setup']))
+      .filter(b => this.now() - b.updatedAt.getTime() >= (b.chertProjectId ? maxAgeMs : unapprovedMs));
     for (const binding of stale) await this.abandon(binding.id);
     return stale.length;
   }
