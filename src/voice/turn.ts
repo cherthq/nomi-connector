@@ -1,7 +1,7 @@
 import { ReadableStream } from 'node:stream/web';
 import { NomiError } from '../nomi/client.js';
 import type { CallMetrics } from './metrics.js';
-import { THINKING_CUE, lineForError, speakable } from './speech.js';
+import { THINKING_CUES, lineForError, speakable } from './speech.js';
 
 /**
  * One caller turn on a call: the caller's words go to Nomi once, and what comes back is spoken. While a slow reply is on
@@ -17,6 +17,8 @@ export interface TurnOptions<F> {
   reply(text: string): Promise<string>;
   /** Speak the cue when no reply came within this many milliseconds. 0 turns the cue off. */
   thinkingCueMs: number;
+  /** The cue to speak; the call varies it. */
+  thinkingCue?: () => string;
   /** The voice pipeline's marker that makes the text so far play at once instead of waiting for more. */
   flush: F;
   metrics: CallMetrics;
@@ -54,7 +56,7 @@ export function answerTurn<F>(text: string, options: TurnOptions<F>): ReadableSt
         cue = setTimeout(() => {
           if (!open) return;
           options.metrics.thinkingCues += 1;
-          push(THINKING_CUE);
+          push(options.thinkingCue?.() ?? THINKING_CUES[0]!);
           push(options.flush);
         }, options.thinkingCueMs);
       }

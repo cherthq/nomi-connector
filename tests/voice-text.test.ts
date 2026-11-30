@@ -2,9 +2,9 @@ import { ReadableStream } from 'node:stream/web';
 import { describe, expect, it } from 'vitest';
 import { NomiError } from '../src/nomi/client.js';
 import { CallMetrics, percentile } from '../src/voice/metrics.js';
-import { THINKING_CUE, greetingFor, lineForError, speakable } from '../src/voice/speech.js';
+import { THINKING_CUES, ThinkingCues, greetingFor, lineForError, speakable } from '../src/voice/speech.js';
 import { answerTurn } from '../src/voice/turn.js';
-import { unsentUserTurn } from '../src/voice/session.js';
+import { quietMoment, unsentUserTurn } from '../src/voice/session.js';
 import { llm } from '@livekit/agents';
 
 describe('speakable replies', () => {
@@ -39,6 +39,31 @@ describe('connector lines', () => {
     expect(greetingFor('Ava')).toBe('Hi, this is Ava on the Chert line. Go ahead.');
     expect(greetingFor('<b>Zoë</b> 💫')).toBe('Hi, this is bZoëb on the Chert line. Go ahead.');
     expect(greetingFor(null)).toBe('Hi, this is your Nomi on the Chert line. Go ahead.');
+  });
+
+  it('varies the thinking cue and never says the same one twice in a row', () => {
+    const cues = new ThinkingCues();
+    let last = '';
+    const said = new Set<string>();
+    for (let i = 0; i < 200; i += 1) {
+      const cue = cues.next();
+      expect(cue).not.toBe(last);
+      last = cue;
+      said.add(cue);
+    }
+    expect(said.size).toBe(THINKING_CUES.length);
+    // Even a picker that always draws the first choice alternates.
+    const fixed = new ThinkingCues(() => 0);
+    expect([fixed.next(), fixed.next(), fixed.next()]).toEqual([THINKING_CUES[0], THINKING_CUES[1], THINKING_CUES[0]]);
+    const top = new ThinkingCues(() => 0.999999);
+    expect(top.next()).toBe(THINKING_CUES[THINKING_CUES.length - 1]);
+  });
+
+  it('keeps every thinking cue short and neutral', () => {
+    for (const cue of THINKING_CUES) {
+      expect(cue.length).toBeLessThan(25);
+      expect(cue).not.toMatch(/nomi|I am|I'm/i);
+    }
   });
 
   it('has a short line for every Nomi failure', () => {
@@ -77,8 +102,18 @@ describe('a call turn', () => {
   it('speaks the cue first and flushes it when the reply is slow', async () => {
     const metrics = new CallMetrics();
     const out = await collect(answerTurn('hello', { reply: () => later(150, 'Here I am.'), thinkingCueMs: 30, flush: FLUSH, metrics }));
-    expect(out).toEqual([THINKING_CUE, FLUSH, 'Here I am.']);
+    expect(out).toEqual([THINKING_CUES[0], FLUSH, 'Here I am.']);
     expect(metrics.thinkingCues).toBe(1);
+  });
+
+  it('speaks the cue the call picked, and sends only the caller words to Nomi', async () => {
+    const metrics = new CallMetrics();
+    const sent: string[] = [];
+    const out = await collect(answerTurn('hello', {
+      reply: text => { sent.push(text); return later(120, 'Here.'); }, thinkingCueMs: 20, thinkingCue: () => 'Hold on a moment.', flush: FLUSH, metrics,
+    }));
+    expect(out).toEqual(['Hold on a moment.', FLUSH, 'Here.']);
+    expect(sent).toEqual(['hello']);
   });
 
   it('never speaks the cue when it is off', async () => {
@@ -101,7 +136,7 @@ describe('a call turn', () => {
       reply: () => later(100, 'Long answer.').then(value => { finished = true; return value; }), thinkingCueMs: 20, flush: FLUSH, metrics,
     });
     const reader = stream.getReader();
-    expect((await reader.read()).value).toBe(THINKING_CUE);
+    expect((await reader.read()).value).toBe(THINKING_CUES[0]);
     await reader.cancel();
     await later(150, undefined);
     expect(finished).toBe(true);
@@ -151,6 +186,17 @@ describe('caller words for the next Nomi message', () => {
   });
 });
 
+describe('a connector line said on its own', () => {
+  it('waits for a moment when nobody talks and no answer is on its way', () => {
+    expect(quietMoment('listening', 'listening')).toBe(true);
+    expect(quietMoment('listening', 'idle')).toBe(true);
+    expect(quietMoment('speaking', 'listening')).toBe(false);
+    expect(quietMoment('listening', 'thinking')).toBe(false);
+    expect(quietMoment('listening', 'speaking')).toBe(false);
+    expect(quietMoment('listening', 'initializing')).toBe(false);
+  });
+});
+
 describe('call metrics', () => {
   it('reports counts and percentiles in whole milliseconds, no words', () => {
     const metrics = new CallMetrics();
@@ -158,10 +204,13 @@ describe('call metrics', () => {
     for (const ms of [900.4, 1200, 3000]) metrics.addFirstAudio(ms);
     metrics.addNomi(4000);
     metrics.greetingMs = 812.6;
+    metrics.greetingPrepared = true;
     expect(metrics.toRecord()).toEqual({
-      turns: 3, interruptions: 0, thinking_cues: 0, nomi_errors: 0, held_turns: 0, first_audio_p50_ms: 1200, first_audio_max_ms: 3000,
-      nomi_p50_ms: 4000, nomi_max_ms: 4000, greeting_ms: 813,
+      turns: 3, interruptions: 0, thinking_cues: 0, nomi_errors: 0, held_turns: 0, notices: 0, first_audio_p50_ms: 1200, first_audio_max_ms: 3000,
+      nomi_p50_ms: 4000, nomi_max_ms: 4000, greeting_ms: 813, greeting_prepared: 1,
     });
+    metrics.greetingPrepared = false;
+    expect(metrics.toRecord().greeting_prepared).toBe(0);
     expect(percentile([5, 1, 3, 2, 4], 50)).toBe(3);
   });
 });

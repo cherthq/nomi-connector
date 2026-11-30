@@ -42,6 +42,7 @@ class FakeVoiceCall implements VoiceCall {
   readonly joined: Promise<void>;
   readonly ended: Promise<string>;
   greeted = 0;
+  readonly notices: string[] = [];
   endedWith: string | undefined;
   bridge = false;
   private resolveJoined!: () => void;
@@ -54,6 +55,7 @@ class FakeVoiceCall implements VoiceCall {
   }
 
   greet(): void { this.greeted += 1; }
+  notice(line: string): void { this.notices.push(line); }
   bridgeSeen(): boolean { return this.bridge; }
   metrics(): Record<string, number> { return { turns: 2, greeting_ms: 700 }; }
 
@@ -94,6 +96,8 @@ interface Harness {
   chats: string[];
   /** The next Nomi answer fails with this kind. */
   nomi: { failWith?: NomiErrorKind };
+  /** The Nomi's profile: its gender, how many times it was read, and a read that waits or fails. */
+  profile: { gender?: string; reads: number; hold?: Promise<void>; failWith?: NomiErrorKind };
   attention: AttentionReason[];
   log: ReturnType<typeof captureLogger>;
   deps: LineHolderDeps;
@@ -254,6 +258,48 @@ describe('line holder', () => {
     expect(h.holder.status().call).toBeNull();
   });
 
+  it('warns once, before the call runs out of time, only once the call was greeted', async () => {
+    h.deps.options = { ...h.deps.options, expiryWarningMs: 4800 };
+    h.holder = new LineHolder(h.deps);
+    h.readiness.push('ready');
+    const { socket, live } = await connected();
+    const now = Date.now();
+    const call = offer(live, { resource_expires_at: now + 5200 });
+    relay.send(socket, call);
+    expect(await relay.frame(socket, f => f.type === 'call.decision')).toMatchObject({ action: 'accept' });
+    const voice = h.voice.calls[0]!;
+    await eventually(() => voice.greeted === 1);
+    expect(voice.notices).toEqual([]);
+    await eventually(() => voice.notices.length === 1);
+    expect(voice.notices).toEqual(['We are almost out of time on this call.']);
+    expect(Date.now()).toBeGreaterThanOrEqual(now + 5200 - 4800 - 50);
+  });
+
+  it('never warns a call that was not greeted, or one that already ended', async () => {
+    h.deps.options = { ...h.deps.options, expiryWarningMs: 4800 };
+    h.holder = new LineHolder(h.deps);
+    const { socket, live } = await connected();
+    // Never ready: no greeting, so no warning.
+    const silent = offer(live, { resource_expires_at: Date.now() + 5200 });
+    relay.send(socket, silent);
+    expect(await relay.frame(socket, f => f.type === 'call.decision' && f.call_id === silent.call_id)).toMatchObject({ action: 'accept' });
+    await new Promise(resolve => setTimeout(resolve, 600));
+    expect(h.voice.calls[0]!.greeted).toBe(0);
+    expect(h.voice.calls[0]!.notices).toEqual([]);
+    relay.send(socket, lifecycle(silent, live, 'ended', 1));
+    await eventually(() => h.holder.status().call === null);
+    // Greeted, then ended before the warning was due.
+    h.readiness.push('ready');
+    const ended = offer(live, { resource_expires_at: Date.now() + 5500 });
+    relay.send(socket, ended);
+    expect(await relay.frame(socket, f => f.type === 'call.decision' && f.call_id === ended.call_id)).toMatchObject({ action: 'accept' });
+    await eventually(() => h.voice.calls[1]!.greeted === 1);
+    relay.send(socket, lifecycle(ended, live, 'ended', 2));
+    await eventually(() => h.holder.status().call === null);
+    await new Promise(resolve => setTimeout(resolve, 800));
+    expect(h.voice.calls[1]!.notices).toEqual([]);
+  });
+
   it('ends the call when the bridge leaves the room', async () => {
     const { call } = await accepted();
     h.voice.calls[0]!.bridgeLeft();
@@ -315,6 +361,49 @@ describe('line holder', () => {
     await text;
     expect(order).toEqual(['text', 'turn']);
     expect(h.chats).toEqual(['how are you']);
+  });
+
+  it('speaks in a voice that suits the companion, reading its profile once per binding', async () => {
+    h.profile.gender = 'Male';
+    const { socket, live, call } = await accepted();
+    expect(h.voice.calls[0]!.spec.companionGender).toBe('Male');
+    relay.send(socket, lifecycle(call, live, 'ended', 1));
+    await eventually(() => h.holder.status().call === null);
+    const second = offer(live);
+    relay.send(socket, second);
+    expect(await relay.frame(socket, f => f.type === 'call.decision' && f.call_id === second.call_id)).toMatchObject({ action: 'accept' });
+    expect(h.voice.calls[1]!.spec.companionGender).toBe('Male');
+    expect(h.profile.reads).toBe(1);
+  });
+
+  it('never waits for the profile: a call before it is known speaks in the default voice', async () => {
+    let release!: () => void;
+    h.profile.hold = new Promise(resolve => { release = resolve; });
+    const { call } = await accepted();
+    expect(h.voice.calls[0]!.spec.companionGender).toBeUndefined();
+    expect(h.holder.status().call).toMatchObject({ callId: call.call_id });
+    release();
+  });
+
+  it('reads the profile again once it has aged', async () => {
+    await h.holder.stop();
+    h = await harness(relay, scope, h.store, h.binding);
+    h.deps.options = { ...h.deps.options, profileTtlMs: 0 };
+    h.holder = new LineHolder(h.deps);
+    const { socket, live, call } = await accepted();
+    relay.send(socket, lifecycle(call, live, 'ended', 1));
+    await eventually(() => h.holder.status().call === null);
+    relay.send(socket, offer(live));
+    await eventually(() => h.voice.calls.length === 2);
+    await eventually(() => h.profile.reads >= 2);
+  });
+
+  it('keeps the default voice and leaves the binding alone when the profile cannot be read', async () => {
+    h.profile.failWith = 'not_found';
+    await accepted();
+    expect(h.voice.calls[0]!.spec.companionGender).toBeUndefined();
+    await eventually(() => h.log.lines.some(line => line.includes('nomi_profile_unavailable')));
+    expect(h.attention).toEqual([]);
   });
 
   it('reports an invalid Nomi key from a call turn', async () => {
@@ -399,6 +488,7 @@ async function harness(relay: FakeRelay, scope: RelayScope, existing?: MemorySto
   const readinessTokens: string[] = [];
   const chats: string[] = [];
   const nomi: { failWith?: NomiErrorKind } = {};
+  const profile: Harness['profile'] = { gender: 'Female', reads: 0 };
   const attention: AttentionReason[] = [];
   const rooms = new FakeRooms();
   const voice = new FakeVoice();
@@ -411,6 +501,12 @@ async function harness(relay: FakeRelay, scope: RelayScope, existing?: MemorySto
         if (nomi.failWith) throw new NomiError(nomi.failWith, undefined, 401);
         chats.push(text);
         return { sentMessage: { uuid: 's', text, sent: 'now' }, replyMessage: { uuid: 'r', text: 'Nomi says hi', sent: 'now' } };
+      },
+      getNomi: async (id: string) => {
+        profile.reads += 1;
+        await profile.hold;
+        if (profile.failWith) throw new NomiError(profile.failWith, undefined, 404);
+        return { uuid: id, name: 'Ava', ...(profile.gender ? { gender: profile.gender } : {}) };
       },
     },
   };
@@ -426,10 +522,13 @@ async function harness(relay: FakeRelay, scope: RelayScope, existing?: MemorySto
       },
     },
     config: { relayOrigin: relay.origin },
-    nomiFor: async () => ({ ...link, client: { chat: (id, text) => link.client.chat(id, text) } }),
-    options: { readinessPollMs: 20, readinessWaitMs: 2000, unsignalledGreetingDelayMs: 20, relay: { welcomeTimeoutMs: 500, freshnessMs: 5000, backoffMs: () => 20 } },
+    nomiFor: async () => ({ ...link, client: { chat: (id, text) => link.client.chat(id, text), getNomi: id => link.client.getNomi(id) } }),
+    options: {
+      readinessPollMs: 20, readinessWaitMs: 2000, unsignalledGreetingDelayMs: 20, profileTtlMs: 60_000,
+      relay: { welcomeTimeoutMs: 500, freshnessMs: 5000, backoffMs: () => 20 },
+    },
   };
   const holder = new LineHolder(deps);
   holder.on('attention', reason => attention.push(reason));
-  return { holder, store, binding, rooms, voice, companions, readiness, readinessTokens, secrets, chats, nomi, attention, log, deps };
+  return { holder, store, binding, rooms, voice, companions, readiness, readinessTokens, secrets, chats, nomi, profile, attention, log, deps };
 }

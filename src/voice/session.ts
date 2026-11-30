@@ -1,20 +1,27 @@
 import { FlushSentinel, initializeLogger, llm, loggerOptions, voice, type VAD } from '@livekit/agents';
 import * as openai from '@livekit/agents-plugin-openai';
 import * as silero from '@livekit/agents-plugin-silero';
-import { Room, RoomEvent, type RemoteParticipant } from '@livekit/rtc-node';
+import { Room, RoomEvent, type AudioFrame, type RemoteParticipant } from '@livekit/rtc-node';
 import type { ReadableStream } from 'node:stream/web';
 import type { Logger } from '../log.js';
 import { CallMetrics } from './metrics.js';
+import { PreparedLines, PreparedSpeech, speakPrepared } from './prepared.js';
+import { StreamingSpeech, openaiSpeechTransport, type SpeechTransport } from './tts.js';
+import { ENDING_SOON, THINKING_CUES, ThinkingCues } from './speech.js';
 import { answerTurn } from './turn.js';
+import { GENDER_VOICES, voiceFor, type CompanionGender } from './voices.js';
 
 /**
  * The voice side of one call, run in this process: the connector's agent joins the call's room with its own token, hears
  * the line's bridge, turns each finished caller turn into text, sends it to Nomi through `reply`, and speaks the answer.
  *
- * The voice pipeline is LiveKit's `voice.AgentSession` with Silero voice activity detection and OpenAI speech to text
- * and text to speech. It has no language model of its own: Nomi answers. The session only runs `llmNode` when it has a
- * model of the `llm.LLM` kind (with none it drops every finished turn), so it gets a stand-in model that is never
- * called, and the agent's `llmNode` does the Nomi turn instead.
+ * The voice pipeline is LiveKit's `voice.AgentSession` with Silero voice activity detection, OpenAI speech to text, and
+ * OpenAI text to speech that plays as it arrives (tts.ts). It has no language model of its own: Nomi answers. The
+ * session only runs `llmNode` when it has a model of the `llm.LLM` kind (with none it drops every finished turn), so it
+ * gets a stand-in model that is never called, and the agent's `llmNode` does the Nomi turn instead.
+ *
+ * What the line says in its own words is made ahead (prepared.ts): the greeting while the call is prepared, and the
+ * thinking cues and the warning before the end once per voice, so they play from memory when they are due.
  */
 
 export interface VoiceCallSpec {
@@ -24,8 +31,10 @@ export interface VoiceCallSpec {
   agentToken: string;
   /** The line bridge's identity in the room: its audio is the caller, and its leaving ends the call. */
   bridgeIdentity: string;
-  /** Said once on `greet()`. */
+  /** Said once on `greet()`. Its audio is made at once, so it is ready by then. */
   greeting: string;
+  /** The companion's gender from its Nomi profile, when known: the call speaks in a voice that suits it. */
+  companionGender?: string | null;
   /** Sends one caller turn to Nomi and returns its reply; throws a NomiError when there is none. */
   reply(text: string): Promise<string>;
 }
@@ -37,6 +46,11 @@ export interface VoiceCall {
   readonly ended: Promise<string>;
   /** Speaks the greeting once, as soon as the session can. */
   greet(): void;
+  /**
+   * Speaks a short connector line once per call, at the next quiet moment: never over the caller or over an answer.
+   * It never goes to Nomi.
+   */
+  notice(line: string): void;
   /** True once the bridge has been in the room. */
   bridgeSeen(): boolean;
   /** Turn counts and timings, no words. */
@@ -55,10 +69,24 @@ export interface VoiceSettings {
   openaiApiKey: string;
   sttModel: string;
   ttsModel: string;
+  /** The voice when the companion's gender is unknown. */
   ttsVoice: string;
+  /** Voices by the companion's gender; each one left out uses GENDER_VOICES. */
+  genderVoices?: Partial<Record<CompanionGender, string>>;
   thinkingCueMs: number;
   /** Stream the caller's audio to the transcription service as it is spoken, instead of one request per finished segment. */
   sttStreaming?: boolean;
+}
+
+/** The connector's own fixed lines, made once per voice and played from memory. */
+const PREPARED_LINES: readonly string[] = [...THINKING_CUES, ENDING_SOON];
+/** A fixed line whose audio has not started arriving by then is made again on a later call. */
+const LINE_FIRST_FRAME_MS = 10_000;
+
+/** What a call's text to speech node asks of the prepared lines. */
+interface LinesForCall {
+  couldBe(text: string): boolean;
+  play(text: string): ReadableStream<AudioFrame> | undefined;
 }
 
 let vadLoad: Promise<VAD> | undefined;
@@ -81,8 +109,17 @@ export function quietVoiceLogs(): void {
 }
 
 export class LiveKitVoice implements VoiceRunner {
+  /** One pool of speech connections for every call of the process. */
+  private readonly speech: SpeechTransport;
+  private readonly lines: PreparedLines;
+
   constructor(private readonly settings: VoiceSettings, private readonly log: Logger) {
     quietVoiceLogs();
+    this.speech = openaiSpeechTransport({ apiKey: settings.openaiApiKey });
+    this.lines = new PreparedLines(
+      (voice, text) => new StreamingSpeech({ transport: this.speech, model: settings.ttsModel, voice }).synthesize(text),
+      { firstFrameMs: LINE_FIRST_FRAME_MS },
+    );
   }
 
   async prewarm(): Promise<void> {
@@ -90,7 +127,16 @@ export class LiveKitVoice implements VoiceRunner {
   }
 
   start(spec: VoiceCallSpec): VoiceCall {
-    return new LiveKitVoiceCall(spec, this.settings, this.log);
+    const callVoice = this.voiceFor(spec.companionGender);
+    // A cue is due seconds into a turn at the earliest, so lines started now are ready for this call's first turn.
+    this.lines.prepare(callVoice, PREPARED_LINES);
+    const lines: LinesForCall = { couldBe: text => this.lines.couldBe(callVoice, text), play: text => this.lines.play(callVoice, text) };
+    return new LiveKitVoiceCall(spec, this.settings, callVoice, this.speech, lines, this.log);
+  }
+
+  /** The voice a call with this companion speaks in. */
+  voiceFor(gender: string | null | undefined): string {
+    return voiceFor(gender, this.settings.ttsVoice, { ...GENDER_VOICES, ...this.settings.genderVoices });
   }
 }
 
@@ -109,7 +155,10 @@ class NomiAgent extends voice.Agent {
   /** Ids of caller messages whose words already went to Nomi. */
   private readonly sent = new Set<string>();
 
-  constructor(private readonly onTurn: (text: string, markSent: () => void) => ReadableStream<string | typeof FlushSentinel>) {
+  constructor(
+    private readonly onTurn: (text: string, markSent: () => void) => ReadableStream<string | typeof FlushSentinel>,
+    private readonly lines: LinesForCall,
+  ) {
     super({ instructions: 'Carry the caller turn to Nomi and speak its reply.' });
   }
 
@@ -117,6 +166,11 @@ class NomiAgent extends voice.Agent {
     const pending = unsentUserTurn(chatCtx, this.sent);
     if (!pending) return null;
     return this.onTurn(pending.text, () => { for (const id of pending.ids) this.sent.add(id); });
+  }
+
+  /** A prepared line plays from memory; everything else is synthesized as it comes. */
+  override async ttsNode(text: ReadableStream<string> | AsyncIterable<string>, modelSettings: voice.ModelSettings): Promise<ReadableStream<AudioFrame> | null> {
+    return speakPrepared(text, this.lines, rest => voice.Agent.default.ttsNode(this, rest, modelSettings));
   }
 }
 
@@ -140,6 +194,11 @@ export function unsentUserTurn(chatCtx: llm.ChatContext, sent: ReadonlySet<strin
 export const TURN_SETTLE_MS = 350;
 
 const CLOSE_TIMEOUT_MS = 3000;
+/**
+ * The prepared greeting is given up when no audio of it arrived this long after the call started, and the greeting is
+ * then said live. The line ends a call that hears nothing within 10 seconds of `bridge_ready`.
+ */
+const GREETING_FIRST_FRAME_MS = 4000;
 
 class LiveKitVoiceCall implements VoiceCall {
   readonly joined: Promise<void>;
@@ -157,8 +216,21 @@ class LiveKitVoiceCall implements VoiceCall {
   private turnEndedAt: number | undefined;
   private greetAskedAt: number | undefined;
   private greeted = false;
+  private noticed = false;
+  private pendingNotice: string | undefined;
+  private userState: voice.UserState = 'listening';
+  private agentState: voice.AgentState = 'initializing';
+  private readonly speech: StreamingSpeech;
+  private readonly greetingAudio: PreparedSpeech;
+  private readonly cues = new ThinkingCues();
 
-  constructor(private readonly spec: VoiceCallSpec, private readonly settings: VoiceSettings, private readonly log: Logger) {
+  constructor(
+    private readonly spec: VoiceCallSpec, private readonly settings: VoiceSettings, ttsVoice: string, transport: SpeechTransport,
+    private readonly lines: LinesForCall, private readonly log: Logger,
+  ) {
+    this.speech = new StreamingSpeech({ transport, model: settings.ttsModel, voice: ttsVoice });
+    // Made while the call is prepared and the bridge connects, so it plays at once on `bridge_ready`.
+    this.greetingAudio = new PreparedSpeech(this.speech.synthesize(spec.greeting), { firstFrameMs: GREETING_FIRST_FRAME_MS });
     this.ended = new Promise(resolve => { this.resolveEnded = resolve; });
     this.joined = this.join();
     this.joined.then(
@@ -176,6 +248,13 @@ class LiveKitVoiceCall implements VoiceCall {
     if (this.live) this.sayGreeting();
   }
 
+  notice(line: string): void {
+    if (this.noticed || this.finished) return;
+    this.noticed = true;
+    this.pendingNotice = line;
+    this.sayNoticeWhenQuiet();
+  }
+
   bridgeSeen(): boolean {
     return this.bridgePresent;
   }
@@ -188,6 +267,7 @@ class LiveKitVoiceCall implements VoiceCall {
     if (this.closing) return this.closing;
     this.finished = true;
     this.resolveEnded(reason);
+    this.greetingAudio.close();
     this.closing = (async () => {
       const session = this.session;
       if (session) await withTimeout(session.close(), CLOSE_TIMEOUT_MS).catch(() => undefined);
@@ -219,7 +299,7 @@ class LiveKitVoiceCall implements VoiceCall {
     const session = new voice.AgentSession({
       vad,
       stt: new openai.STT({ apiKey: this.settings.openaiApiKey, model: this.settings.sttModel, language: 'en', useRealtime: this.settings.sttStreaming === true }),
-      tts: new openai.TTS({ apiKey: this.settings.openaiApiKey, model: this.settings.ttsModel, voice: this.settings.ttsVoice as openai.TTSVoices }),
+      tts: this.speech,
       llm: new NomiTurnModel(),
       turnHandling: {
         // Voice activity alone decides a turn: no cloud turn detector. The wait after speech is longer than usual
@@ -237,7 +317,7 @@ class LiveKitVoiceCall implements VoiceCall {
     this.watch(session);
     this.session = session;
     await session.start({
-      agent: new NomiAgent((text, markSent) => this.turn(text, markSent)),
+      agent: new NomiAgent((text, markSent) => this.turn(text, markSent), this.lines),
       room: this.room,
       record: false,
       inputOptions: {
@@ -252,32 +332,65 @@ class LiveKitVoiceCall implements VoiceCall {
     }
     this.live = true;
     if (this.greetAskedAt !== undefined) this.sayGreeting();
+    this.sayNoticeWhenQuiet();
   }
 
   private turn(text: string, markSent: () => void): ReadableStream<string | typeof FlushSentinel> {
     this.turnEndedAt = this.speechEndedAt ?? Date.now();
     return answerTurn(text, {
-      reply: this.spec.reply, thinkingCueMs: this.settings.thinkingCueMs, flush: FlushSentinel, metrics: this.stats,
-      settleMs: TURN_SETTLE_MS, onSend: markSent,
+      reply: this.spec.reply, thinkingCueMs: this.settings.thinkingCueMs, thinkingCue: () => this.cues.next(), flush: FlushSentinel,
+      metrics: this.stats, settleMs: TURN_SETTLE_MS, onSend: markSent,
     });
   }
 
   private sayGreeting(): void {
     if (this.greeted || !this.session || this.finished) return;
     this.greeted = true;
+    if (!this.greetingAudio.usable) return this.sayGreetingLive();
+    this.stats.greetingPrepared = true;
+    // When its making fails before a frame played, the greeting is made again, live.
+    this.speakGreeting(this.greetingAudio.stream(() => this.sayGreetingLive()));
+  }
+
+  private sayGreetingLive(): void {
+    this.stats.greetingPrepared = false;
+    this.speakGreeting(undefined);
+  }
+
+  private speakGreeting(audio: ReturnType<PreparedSpeech['stream']> | undefined): void {
+    if (!this.session || this.finished) return;
     try {
-      this.session.say(this.spec.greeting, { allowInterruptions: true, addToChatCtx: false });
+      this.session.say(this.spec.greeting, { ...(audio ? { audio } : {}), allowInterruptions: true, addToChatCtx: false });
     } catch {
       this.log.warn('voice_greeting_failed', { call_id: this.spec.callId });
+    }
+  }
+
+  private sayNoticeWhenQuiet(): void {
+    const line = this.pendingNotice;
+    if (line === undefined || !this.session || !this.live || this.finished) return;
+    if (!quietMoment(this.userState, this.agentState)) return;
+    this.pendingNotice = undefined;
+    // A turn whose answer had nothing to say must not time its first audio by this line.
+    this.turnEndedAt = undefined;
+    this.stats.notices += 1;
+    try {
+      this.session.say(line, { allowInterruptions: true, addToChatCtx: false });
+    } catch {
+      this.log.warn('voice_notice_failed', { call_id: this.spec.callId });
     }
   }
 
   private watch(session: voice.AgentSession): void {
     const events = voice.AgentSessionEventTypes;
     session.on(events.UserStateChanged, event => {
+      this.userState = event.newState;
       if (event.newState === 'listening' && event.oldState === 'speaking') this.speechEndedAt = event.speechTimestamp ?? event.createdAt;
+      this.sayNoticeWhenQuiet();
     });
     session.on(events.AgentStateChanged, event => {
+      this.agentState = event.newState;
+      this.sayNoticeWhenQuiet();
       if (event.newState !== 'speaking') return;
       const now = Date.now();
       if (this.turnEndedAt !== undefined) {
@@ -297,6 +410,11 @@ class LiveKitVoiceCall implements VoiceCall {
       void this.end(event.reason === voice.CloseReason.PARTICIPANT_DISCONNECTED ? 'bridge_left' : event.reason === voice.CloseReason.ERROR ? 'voice_error' : 'session_closed');
     });
   }
+}
+
+/** Nobody is talking and no answer is on its way. */
+export function quietMoment(user: voice.UserState, agent: voice.AgentState): boolean {
+  return user !== 'speaking' && (agent === 'listening' || agent === 'idle');
 }
 
 function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {

@@ -4,12 +4,19 @@
  * It creates a call room on the real LiveKit project, starts the connector's voice session in it with a stub `reply`
  * that answers "You said: <words>", and joins a fake caller under a bridge identity that publishes a short speech clip
  * (synthesized once with OpenAI text to speech and cached). It triggers the greeting directly, as `bridge_ready` would,
- * then checks that the agent's audio is audible, that the stub received a transcript, and that a slow reply is preceded
- * by the thinking cue. It prints only timings and pass or fail, and removes the room at the end.
+ * then checks that the agent's audio is audible, that the stub received a transcript, that a slow reply is preceded by
+ * the thinking cue, and that the warning before the call's time runs out is heard at a quiet moment. It prints only
+ * timings, the voice chosen, and pass or fail, and removes the room at the end.
+ *
+ * Timings, all in milliseconds of wall time as the fake caller hears them:
+ * - greeting_first_audio_ms: from `greet()` to the first audible greeting audio.
+ * - turnN_end_of_speech_to_audio_ms: from the end of the caller's clip to the first audible answer (for turn two, the cue).
+ * - turnN_reply_to_audio_ms: from the stub's reply to its first audible audio: text to speech and transport.
  *
  * Run: npx tsx scripts/voice-smoke.ts
  * Environment: LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, OPENAI_API_KEY. VOICE_SMOKE_CLIP: where to cache the clip
- * (default: a temp folder). Set NODE_ENV=production to keep the LiveKit client's debug lines out of the output.
+ * (default: a temp folder). VOICE_SMOKE_GENDER: the companion's gender for the voice choice (default Female). Set
+ * NODE_ENV=production to keep the LiveKit client's debug lines out of the output.
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -23,6 +30,7 @@ import {
 import type { Logger } from '../src/log.js';
 import { LiveKitRooms } from '../src/voice/room.js';
 import { LiveKitVoice } from '../src/voice/session.js';
+import { ENDING_SOON } from '../src/voice/speech.js';
 
 const SAMPLE_RATE = 24_000;
 const FRAME_MS = 10;
@@ -40,6 +48,7 @@ const livekit = {
 };
 const openaiKey = env('OPENAI_API_KEY') ?? '';
 const clipPath = process.env.VOICE_SMOKE_CLIP ?? join(tmpdir(), 'nomi-voice-smoke', 'caller-clip.pcm');
+const gender = process.env.VOICE_SMOKE_GENDER ?? 'Female';
 
 const results: Record<string, number | string | boolean> = {};
 const voiceEvents: string[] = [];
@@ -75,9 +84,12 @@ function rms(frame: AudioFrame): number {
 /** Watches the agent's audio and records when each audible stretch starts. */
 class AgentEar {
   readonly starts: number[] = [];
+  /** True once the caller hears the agent's track at all. */
+  subscribed = false;
   private lastAudible = 0;
 
   listen(track: RemoteTrack): void {
+    this.subscribed = true;
     void (async () => {
       for await (const frame of new AudioStream(track, SAMPLE_RATE, 1)) {
         const now = performance.now();
@@ -146,8 +158,10 @@ async function main(): Promise<boolean> {
   try {
     t = performance.now();
     const [agent, bridge] = await Promise.all([rooms.agentGrant(room, resourceExpiresAt), rooms.bridgeGrant(room, callId, resourceExpiresAt)]);
+    results.voice = voice.voiceFor(gender);
     call = voice.start({
       callId, livekitUrl: rooms.livekitUrl, agentToken: agent.token, bridgeIdentity: bridge.identity, greeting: 'Hi, this is Ava on the Chert line. Go ahead.',
+      companionGender: gender,
       reply: async text => {
         transcripts.push(text);
         turn += 1;
@@ -169,7 +183,9 @@ async function main(): Promise<boolean> {
     const source = new AudioSource(SAMPLE_RATE, 1);
     await caller.localParticipant!.publishTrack(LocalAudioTrack.createAudioTrack('caller', source), new TrackPublishOptions({ source: TrackSource.SOURCE_MICROPHONE }));
 
-    // What bridge_ready would trigger.
+    // What bridge_ready would trigger. The line reports it once the bridge carries audio both ways, so the greeting
+    // waits for the caller to hear the agent's track.
+    results.agent_track_heard = await until(() => ear.subscribed, 5000);
     const greetAt = performance.now();
     call.greet();
     const greeted = await until(() => ear.firstAfter(greetAt) !== undefined, 10_000);
@@ -182,7 +198,10 @@ async function main(): Promise<boolean> {
     results.turn1_transcribed = await until(() => transcripts.length >= 1, 15_000);
     if (results.turn1_transcribed) results.turn1_transcript_ms = Math.round(replyAt - spokeAt);
     results.turn1_audible = await until(() => ear.firstAfter(spokeAt) !== undefined, 15_000);
-    if (results.turn1_audible) results.turn1_end_of_speech_to_audio_ms = Math.round(ear.firstAfter(spokeAt)! - spokeAt);
+    if (results.turn1_audible) {
+      results.turn1_end_of_speech_to_audio_ms = Math.round(ear.firstAfter(spokeAt)! - spokeAt);
+      if (replyAt > spokeAt) results.turn1_reply_to_audio_ms = Math.round(ear.firstAfter(spokeAt)! - replyAt);
+    }
     results.turn1_heard_words = /hear/i.test(transcripts[0] ?? '');
     await until(() => ear.quietSince(1200), 15_000);
 
@@ -196,6 +215,13 @@ async function main(): Promise<boolean> {
     results.turn2_cue_before_reply = cueHeard && ear.firstAfter(spokeAt)! < replyAt;
     await until(() => ear.quietSince(1000), 15_000);
 
+    // What the line holder does about 20 seconds before the call's time runs out.
+    const noticeAt = performance.now();
+    call.notice(ENDING_SOON);
+    results.notice_audible = await until(() => ear.firstAfter(noticeAt) !== undefined, 10_000);
+    if (results.notice_audible) results.notice_first_audio_ms = Math.round(ear.firstAfter(noticeAt)! - noticeAt);
+    await until(() => ear.quietSince(1000), 10_000);
+
     const metrics = call.metrics();
     for (const [key, value] of Object.entries(metrics)) results[`session_${key}`] = value;
     results.agent_bridge_seen = call.bridgeSeen();
@@ -206,8 +232,8 @@ async function main(): Promise<boolean> {
     await rooms.deleteRoom(room).then(() => { results.room_deleted = true; }, () => { results.room_deleted = false; });
     results.room_delete_ms = Math.round(performance.now() - t);
   }
-  const checks = ['greeting_audible', 'turn1_transcribed', 'turn1_audible', 'turn1_heard_words', 'turn2_transcribed', 'turn2_reply_audible', 'turn2_cue_before_reply', 'room_deleted'];
-  return checks.every(name => results[name] === true) && results.session_turns === 2 && results.session_thinking_cues === 1;
+  const checks = ['agent_track_heard', 'greeting_audible', 'turn1_transcribed', 'turn1_audible', 'turn1_heard_words', 'turn2_transcribed', 'turn2_reply_audible', 'turn2_cue_before_reply', 'notice_audible', 'room_deleted'];
+  return checks.every(name => results[name] === true) && results.session_turns === 2 && results.session_thinking_cues === 1 && results.session_notices === 1;
 }
 
 const passed = await main().catch(error => {
