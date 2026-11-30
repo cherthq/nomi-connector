@@ -338,8 +338,8 @@ class LiveKitVoiceCall implements VoiceCall {
   private turn(text: string, markSent: () => void): ReadableStream<string | typeof FlushSentinel> {
     this.turnEndedAt = this.speechEndedAt ?? Date.now();
     return answerTurn(text, {
-      reply: this.spec.reply, thinkingCueMs: this.settings.thinkingCueMs, thinkingCue: () => this.cues.next(), flush: FlushSentinel, metrics: this.stats,
-      settleMs: TURN_SETTLE_MS, onSend: markSent,
+      reply: this.spec.reply, thinkingCueMs: this.settings.thinkingCueMs, thinkingCue: () => this.cues.next(), flush: FlushSentinel,
+      metrics: this.stats, settleMs: TURN_SETTLE_MS, onSend: markSent,
     });
   }
 
@@ -348,12 +348,8 @@ class LiveKitVoiceCall implements VoiceCall {
     this.greeted = true;
     if (!this.greetingAudio.usable) return this.sayGreetingLive();
     this.stats.greetingPrepared = true;
-    const audio = this.greetingAudio.stream(() => {
-      // Its making failed before a frame played: the greeting is made again, live.
-      this.stats.greetingPrepared = false;
-      this.sayGreetingLive();
-    });
-    this.speakGreeting(audio);
+    // When its making fails before a frame played, the greeting is made again, live.
+    this.speakGreeting(this.greetingAudio.stream(() => this.sayGreetingLive()));
   }
 
   private sayGreetingLive(): void {

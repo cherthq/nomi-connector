@@ -315,7 +315,8 @@ export class LineHolder extends EventEmitter<LineHolderEvents> {
   /**
    * The Nomi's gender for the call voice, from memory. The profile is read once per binding and again after a while; a
    * call never waits for it and speaks in the default voice until it is known. A failed read changes nothing else: the
-   * voice is not a reason to bother the person.
+   * voice is not a reason to bother the person. The read is not a message, so it does not queue behind the companion's
+   * messages: Nomi refuses only a second message while it is answering one.
    */
   private companionGender(link: NomiLink): string | null | undefined {
     const known = this.profile?.nomiId === link.nomiId ? this.profile : undefined;
@@ -338,7 +339,8 @@ export class LineHolder extends EventEmitter<LineHolderEvents> {
     call.expiry = setTimeout(() => void this.finish(call, 'ended', 'resource_expired'),
       Math.max(0, call.frame.resource_expires_at + graceMs - this.clock.wall()));
     call.expiry.unref?.();
-    const warnIn = (call.endsAt ?? call.frame.resource_expires_at) - (this.deps.options?.expiryWarningMs ?? EXPIRY_WARNING_MS) - this.clock.wall();
+    const warnAt = (call.endsAt ?? call.frame.resource_expires_at) - (this.deps.options?.expiryWarningMs ?? EXPIRY_WARNING_MS);
+    const warnIn = warnAt - this.clock.wall();
     if (warnIn > 0) {
       call.warning = setTimeout(() => {
         // Only a call that is under way is warned: one never greeted has nobody to tell.
