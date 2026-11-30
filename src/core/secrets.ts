@@ -9,8 +9,9 @@ export class Secrets {
     const sealed = await this.store.getSecret(bindingId, name);
     if (sealed === undefined) return undefined;
     const plain = this.sealer.open(sealed, fieldAad(bindingId, name));
-    // A value sealed under an older key is sealed again under the current one.
-    if (this.sealer.stale(sealed)) await this.store.setSecret(bindingId, name, this.sealer.seal(plain, fieldAad(bindingId, name)));
+    // A value sealed under an older key is sealed again under the current one, but only while it is unchanged: a
+    // disconnect or a new key between the read and this write must win.
+    if (this.sealer.stale(sealed)) await this.store.replaceSecret(bindingId, name, sealed, this.sealer.seal(plain, fieldAad(bindingId, name)));
     return plain;
   }
 

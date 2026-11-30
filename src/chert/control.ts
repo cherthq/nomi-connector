@@ -284,7 +284,14 @@ export class ChertControl {
   }
 
   private async json(response: Response): Promise<unknown> {
-    const text = await response.text();
+    let text: string;
+    try {
+      text = await response.text();
+    } catch {
+      // The body was lost after Chert answered (a dropped connection or the timeout). Chert may have acted, so this is
+      // ambiguous like any lost answer: a send is retried only with the same key.
+      throw new ChertError('network', response.status, 'response_lost');
+    }
     if (text.length > 1024 * 1024) throw new ChertError('invalid', response.status, 'response_too_large');
     try { return JSON.parse(text); } catch { throw new ChertError('invalid', response.status, 'response_invalid'); }
   }

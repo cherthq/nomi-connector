@@ -53,6 +53,13 @@ export class MemoryStore implements Store {
     else this.secrets.set(`${bindingId}:${name}`, sealed);
   }
 
+  async replaceSecret(bindingId: string, name: SecretName, expected: string, sealed: string): Promise<boolean> {
+    const key = `${bindingId}:${name}`;
+    if (this.secrets.get(key) !== expected) return false;
+    this.secrets.set(key, sealed);
+    return true;
+  }
+
   async clearSecrets(bindingId: string): Promise<void> {
     for (const key of [...this.secrets.keys()]) if (key.startsWith(`${bindingId}:`)) this.secrets.delete(key);
   }

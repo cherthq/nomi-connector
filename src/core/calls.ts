@@ -360,8 +360,8 @@ export class LineHolder extends EventEmitter<LineHolderEvents> {
     const until = this.clock.mono() + (this.deps.options?.readinessWaitMs ?? 30_000);
     // The project API key does not run out; the 30-day sign-in credential is the fallback. Without either, the call
     // would never be greeted and the line would end it, so the greeting falls back to the bridge joining.
-    const login = await this.deps.secrets.get(this.bindingId, 'chert_api_key').catch(() => undefined)
-      ?? await this.deps.secrets.get(this.bindingId, 'chert_login').catch(() => undefined);
+    const apiKey = await this.deps.secrets.get(this.bindingId, 'chert_api_key').catch(() => undefined);
+    const login = apiKey ?? await this.deps.secrets.get(this.bindingId, 'chert_login').catch(() => undefined);
     if (!login) {
       this.log('warn', 'call_readiness_unavailable', { call_id: call.callId });
       return this.greetWithoutSignal(call);
@@ -375,7 +375,7 @@ export class LineHolder extends EventEmitter<LineHolderEvents> {
       });
       if (isOver(call)) return;
       if (state === 'refused') {
-        this.attention('chert_key_invalid');
+        this.attention(apiKey ? 'chert_key_invalid' : 'chert_login_expired');
         return this.greetWithoutSignal(call);
       }
       if (state === 'terminal') return void this.finish(call, 'ended', 'call_terminal');
@@ -497,10 +497,11 @@ export class LineHolder extends EventEmitter<LineHolderEvents> {
   private async lineTaken(cause: LineTakenCause): Promise<void> {
     if (!this.running) return;
     this.log('warn', 'line_taken', { cause });
-    // Only a ready binding is marked: a person who just disconnected must not see a stale "line taken".
+    // Only calls are affected: texts go on, so the binding stays ready and only gains the reason. A binding that is not
+    // ready (for example just disconnected) is left alone, so nobody sees a stale "line taken".
     const binding = await this.deps.store.getBinding(this.bindingId).catch(() => undefined);
     if (this.running && binding?.state === 'ready') {
-      await this.deps.store.updateBinding(this.bindingId, { state: 'needs_attention', reason: 'line_taken' })
+      await this.deps.store.updateBinding(this.bindingId, { reason: 'line_taken' })
         .catch(() => this.log('error', 'binding_update_failed'));
     }
     this.attention('line_taken');

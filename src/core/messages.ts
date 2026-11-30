@@ -147,7 +147,7 @@ export class MessageLoop {
   private readonly unsubscribe: () => void;
 
   constructor(private readonly deps: MessageLoopDeps, private binding: Binding) {
-    this.unsubscribe = deps.companions.get(binding.id).onCallEnded(() => void this.drain());
+    this.unsubscribe = deps.companions.get(binding.id).onCallEnded(() => this.drainSafely());
     this.lastActivity = this.now() - POLL_FAST_FOR_MS;
   }
 
@@ -304,6 +304,14 @@ export class MessageLoop {
     for (const id of this.outboundStates.keys()) if (!listed.has(id)) this.outboundStates.delete(id);
   }
 
+  /**
+   * Runs a drain from a timer or an event, where nobody awaits it. A failure (a store error, a lost answer) is logged
+   * and the next poll tries again; it must never become an unhandled rejection, which would stop the process.
+   */
+  private drainSafely(): void {
+    this.drain().catch(error => this.deps.log.error('drain_failed', { binding_id: this.binding.id, error }));
+  }
+
   /** Answers due texts in Chert order. Stops at the first one that must wait, so order is kept. */
   async drain(): Promise<void> {
     if (this.draining || this.stopped) return;
@@ -321,7 +329,7 @@ export class MessageLoop {
         const waitMs = next.notBefore ? next.notBefore.getTime() - this.now() : 0;
         if (waitMs > 0) {
           clearTimeout(this.wake);
-          this.wake = setTimeout(() => void this.drain(), Math.min(waitMs, 60_000));
+          this.wake = setTimeout(() => this.drainSafely(), Math.min(waitMs, 60_000));
           this.wake.unref?.();
           return;
         }

@@ -13,7 +13,7 @@ import { Ops } from './ops.js';
 import { Sealer } from './seal.js';
 import { MemoryStore } from './store/memory.js';
 import { PostgresStore } from './store/postgres.js';
-import type { Binding, Store } from './store/types.js';
+import type { AttentionReason, Binding, Store } from './store/types.js';
 import { Supervisor } from './supervisor.js';
 import { LiveKitRooms, type CallRooms } from './voice/room.js';
 import { LiveKitVoice, type VoiceRunner } from './voice/session.js';
@@ -47,7 +47,7 @@ export async function startService(config: Config, log: Logger, overrides: Servi
 
   let store: Store;
   if (overrides.store) store = overrides.store;
-  else if (config.databaseUrl) store = new PostgresStore(config.databaseUrl, { ssl: /[?&]sslmode=require/.test(config.databaseUrl) });
+  else if (config.databaseUrl) store = new PostgresStore(config.databaseUrl, { onError: error => log.error('store_connection_error', { error }) });
   else {
     if (process.env.NODE_ENV === 'production') throw new Error('DATABASE_URL is required in production');
     log.warn('store_in_memory');
@@ -84,6 +84,19 @@ export async function startService(config: Config, log: Logger, overrides: Servi
   const rooms = overrides.rooms ?? (config.livekit ? new LiveKitRooms(config.livekit) : undefined);
   if (voice) void voice.prewarm().catch(() => log.warn('voice_prewarm_failed'));
 
+  /**
+   * A problem found on a call reaches the binding, so the page shows it and the person can fix it. A key problem pauses
+   * the binding (texts would fail too); a line problem only turns calls off, and texts go on.
+   */
+  const callAttention = async (bindingId: string, reason: AttentionReason): Promise<void> => {
+    const current = await store.getBinding(bindingId);
+    if (!current || current.state !== 'ready' || current.reason === reason) return;
+    const keyProblem = reason === 'nomi_key_invalid' || reason === 'nomi_missing' || reason === 'chert_key_invalid';
+    await store.updateBinding(bindingId, keyProblem ? { state: 'needs_attention', reason } : { reason });
+    log.warn('binding_call_attention', { binding_id: bindingId, reason });
+    bindingChanged(bindingId);
+  };
+
   supervisor = new Supervisor({
     store, log, pollIntervalMs: config.pollIntervalMs,
     messageLoop: binding => new MessageLoop({
@@ -93,13 +106,17 @@ export async function startService(config: Config, log: Logger, overrides: Servi
     }, binding),
     lineHolder: binding => {
       if (!voice || !rooms) return undefined;
-      return new LineHolder({
+      const holder = new LineHolder({
         binding, store, secrets, control, companions, config, log, rooms, voice,
         nomiFor: async id => {
           const current = await store.getBinding(id);
           return current ? nomiFor(current) : undefined;
         },
       });
+      holder.on('attention', reason => {
+        callAttention(binding.id, reason).catch(error => log.error('call_attention_failed', { binding_id: binding.id, error }));
+      });
+      return holder;
     },
   });
 

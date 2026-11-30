@@ -598,3 +598,26 @@ describe('long replies', () => {
     expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ state: 'replied', replyChertId: 'id-2' });
   });
 });
+
+describe('failures nobody awaits', () => {
+  it('logs a store failure in a drain that a call ending starts, instead of an unhandled rejection', async () => {
+    const h = harness();
+    const binding = await h.readyBinding();
+    const loop = new MessageLoop(h.deps, binding);
+    const companion = h.companions.get(binding.id);
+    companion.beginCall('call-x');
+    h.store.getBinding = async () => { throw new Error('pool timeout'); };
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown) => rejections.push(reason);
+    process.on('unhandledRejection', onRejection);
+    try {
+      companion.endCall('call-x');
+      await new Promise(resolve => setTimeout(resolve, 50));
+    } finally {
+      process.off('unhandledRejection', onRejection);
+      loop.stop();
+    }
+    expect(rejections).toEqual([]);
+    expect(h.logs.some(line => line.includes('"event":"drain_failed"'))).toBe(true);
+  });
+});

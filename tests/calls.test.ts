@@ -422,12 +422,12 @@ describe('line holder', () => {
     expect(h.rooms.deleted).toHaveLength(1);
   });
 
-  it('marks a ready binding as line taken when welcomed as draining', async () => {
+  it('marks a ready binding as line taken when welcomed as draining, and keeps it ready so texts go on', async () => {
     await h.holder.start();
     const socket = await relay.connection(0);
     relay.welcome(socket, { ...scope, connection_generation: 4 }, 'draining');
     await eventually(() => h.attention.includes('line_taken'));
-    expect(await h.store.getBinding(h.binding.id)).toMatchObject({ state: 'needs_attention', reason: 'line_taken' });
+    expect(await h.store.getBinding(h.binding.id)).toMatchObject({ state: 'ready', reason: 'line_taken' });
   });
 
   it('does not overwrite a disconnected binding when the credential is refused', async () => {
@@ -438,13 +438,21 @@ describe('line holder', () => {
     expect((await h.store.getBinding(h.binding.id))?.state).toBe('disconnected');
   });
 
-  it('reports a refused readiness read and still greets once the bridge is in the room', async () => {
+  it('reports a refused sign-in on the readiness read and still greets once the bridge is in the room', async () => {
     h.readiness.push('refused' as CallReadiness);
     await accepted();
-    await eventually(() => h.attention.includes('chert_key_invalid'));
+    await eventually(() => h.attention.includes('chert_login_expired'));
     expect(h.voice.calls[0]!.greeted).toBe(0);
     h.voice.calls[0]!.bridge = true;
     await eventually(() => h.voice.calls[0]!.greeted === 1);
+  });
+
+  it('reports a refused API key on the readiness read as the key, not the sign-in', async () => {
+    h.secrets.set('chert_api_key', API_KEY);
+    h.readiness.push('refused' as CallReadiness);
+    await accepted();
+    await eventually(() => h.attention.includes('chert_key_invalid'));
+    expect(h.attention).not.toContain('chert_login_expired');
   });
 
   it('reads readiness with the project API key, which does not run out, before the sign-in credential', async () => {

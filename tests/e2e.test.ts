@@ -238,6 +238,17 @@ describe('the whole connector, end to end', () => {
     await eventually(() => rooms.deleted.includes(rooms.created[0]!));
   }, 30_000);
 
+  it('keeps answering texts when another session takes the line for calls, and shows why calls are off', async () => {
+    fakes.relay.refuseWith = 401;
+    fakes.relay.latest().socket.terminate();
+    const [binding] = await service.store.listBindings(['ready', 'needs_attention']);
+    await eventually(async () => (await service.store.getBinding(binding!.id))?.reason === 'line_taken', 10_000, 'line taken recorded');
+    expect((await service.store.getBinding(binding!.id))?.state).toBe('ready');
+    fakes.inbound.push({ id: 'text-2', line_id: LINE, direction: 'inbound', state: 'received', masked_recipient: '•••1111', text: 'Still there?', created_at: new Date(Date.now() + 2000).toISOString() });
+    await eventually(() => fakes.sent.some(s => s.text === 'Mia heard: Still there?'), 10_000, 'text answered after line taken');
+    expect(await status()).toMatchObject({ state: 'ready' });
+  }, 30_000);
+
   it('never logs a credential, phone number or any words', () => {
     const all = logs.join('\n');
     expect(all).not.toMatch(/ftu_|ftc_|ftk_|eyJ|sk-/);

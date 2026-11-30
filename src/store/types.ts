@@ -147,6 +147,11 @@ export interface Store {
   setSecret(bindingId: string, name: SecretName, sealed: string | null): Promise<void>;
   /** Removes every secret of a binding (disconnect). */
   clearSecrets(bindingId: string): Promise<void>;
+  /**
+   * Replaces a sealed value only while it still equals `expected`. Used to seal a value again under a newer key without
+   * bringing back a value that a disconnect removed, or overwriting a key the person just replaced.
+   */
+  replaceSecret(bindingId: string, name: SecretName, expected: string, sealed: string): Promise<boolean>;
 
   /** Inserts the message when its id is new. Returns false when it was already known. */
   insertInbound(message: Omit<InboundMessage, 'receivedAt' | 'updatedAt'>): Promise<boolean>;

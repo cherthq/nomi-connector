@@ -175,11 +175,14 @@ function assignments<P extends object>(patch: P, columns: Record<keyof P, string
 export class PostgresStore implements Store {
   private readonly pool: pg.Pool;
 
-  constructor(connectionString: string, options: { ssl?: boolean } = {}) {
-    this.pool = new pg.Pool({
-      connectionString, max: 8, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 10_000,
-      ...(options.ssl ? { ssl: { rejectUnauthorized: false } } : {}),
-    });
+  /**
+   * TLS follows the connection string (`sslmode=verify-full` and friends), with the certificate checked; a private
+   * network address needs none. `onError` hears failures of idle pooled connections (a database restart or a proxy
+   * cutting idle links): without a listener node-postgres raises them as uncaught exceptions and the process stops.
+   */
+  constructor(connectionString: string, options: { onError?: (error: Error) => void } = {}) {
+    this.pool = new pg.Pool({ connectionString, max: 8, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 10_000 });
+    this.pool.on('error', error => options.onError?.(error));
   }
 
   async migrate(): Promise<void> {
@@ -243,6 +246,13 @@ export class PostgresStore implements Store {
     await this.pool.query(
       `insert into binding_secrets (binding_id, name, sealed) values ($1, $2, $3)
        on conflict (binding_id, name) do update set sealed = excluded.sealed, updated_at = now()`, [bindingId, name, sealed]);
+  }
+
+  async replaceSecret(bindingId: string, name: SecretName, expected: string, sealed: string): Promise<boolean> {
+    const { rowCount } = await this.pool.query(
+      'update binding_secrets set sealed = $4, updated_at = now() where binding_id = $1 and name = $2 and sealed = $3',
+      [bindingId, name, expected, sealed]);
+    return rowCount === 1;
   }
 
   async clearSecrets(bindingId: string): Promise<void> {

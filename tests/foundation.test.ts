@@ -145,6 +145,14 @@ describe('Chert control client', () => {
     expect((await control.listSharedMessages('ftk', PROJECT)).map(m => m.id)).toEqual(['a']);
   });
 
+  it('reports a body lost after Chert answered as an ambiguous network failure, not a raw error', async () => {
+    const broken = new ReadableStream({ start(controller) { controller.error(new TypeError('terminated')); } });
+    const { control } = fakeFetch(() => new Response(broken, { status: 201 }));
+    const error = await control.sendSharedMessage('ftk', PROJECT, { lineId: 'l', recipient: 'r', text: 't' }, 'k').catch(e => e);
+    expect(error).toBeInstanceOf(ChertError);
+    expect(error).toMatchObject({ kind: 'network', ambiguous: true });
+  });
+
   it('refuses a sign-in page that is not on Chert', async () => {
     const { control } = fakeFetch(() => ok({
       device_code: `fdc_${'a'.repeat(43)}`, user_code: 'ABCD-EFGH', verification_url: 'https://evil.example/cli',
@@ -177,5 +185,28 @@ describe('Chert control client', () => {
     expect(await control.callReadiness('t', PROJECT, LINE, CALL)).toBe('ready');
     status = 'ended';
     expect(await control.callReadiness('t', PROJECT, LINE, CALL)).toBe('terminal');
+  });
+});
+
+describe('secrets sealed under an older key', () => {
+  it('are sealed again on read, but a disconnect between the read and the write wins', async () => {
+    const { MemoryStore } = await import('../src/store/memory.js');
+    const { Secrets } = await import('../src/core/secrets.js');
+    const oldKey = randomBytes(32), newKey = randomBytes(32);
+    const store = new MemoryStore();
+    const { id } = await store.createBinding();
+    await new Secrets(store, new Sealer(new Map([[1, oldKey]]))).set(id, 'nomi_api_key', 'the-key');
+    const rotated = new Sealer(new Map([[1, oldKey], [2, newKey]]));
+
+    // Plain read after rotation: the value opens and is sealed again under the new key.
+    expect(await new Secrets(store, rotated).get(id, 'nomi_api_key')).toBe('the-key');
+    expect((await store.getSecret(id, 'nomi_api_key'))?.startsWith('v2.')).toBe(true);
+
+    // A disconnect lands while a read of an old value is in flight: the value must stay gone.
+    await new Secrets(store, new Sealer(new Map([[1, oldKey]]))).set(id, 'nomi_api_key', 'the-key');
+    const racing = Object.create(store) as typeof store;
+    racing.getSecret = async (b, n) => { const value = await store.getSecret(b, n); await store.clearSecrets(b); return value; };
+    expect(await new Secrets(racing, rotated).get(id, 'nomi_api_key')).toBe('the-key');
+    expect(await store.getSecret(id, 'nomi_api_key')).toBeUndefined();
   });
 });

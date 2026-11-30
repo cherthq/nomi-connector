@@ -7,16 +7,24 @@ async function main(): Promise<void> {
   const log = createLogger();
   const service = await startService(config, log);
   let stopping = false;
-  const stop = async (signal: string) => {
+  const stop = async (signal: string, code = 0) => {
     if (stopping) return;
     stopping = true;
     log.info('connector_stopping', { signal });
     await service.stop();
     log.info('connector_stopped', {});
-    process.exit(0);
+    process.exit(code);
   };
   process.on('SIGTERM', () => void stop('SIGTERM'));
   process.on('SIGINT', () => void stop('SIGINT'));
+  // Last line of defence. A rejection nobody handled is a bug to fix, but it must not end every live call: log it and
+  // carry on. An uncaught exception may leave state half changed, so the process stops cleanly and the platform
+  // restarts it.
+  process.on('unhandledRejection', error => log.error('unhandled_rejection', { error }));
+  process.on('uncaughtException', error => {
+    log.error('uncaught_exception', { error });
+    void stop('uncaughtException', 1);
+  });
 }
 
 main().catch(error => {

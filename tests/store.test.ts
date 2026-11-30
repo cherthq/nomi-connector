@@ -34,6 +34,18 @@ function contract(name: string, make: () => Promise<Store>) {
       expect(await store.getSecret(id, 'chert_api_key')).toBeUndefined();
     });
 
+    it('replaces a secret only while it still has the expected value', async () => {
+      const { id } = await store.createBinding();
+      await store.setSecret(id, 'nomi_api_key', 'v1.old');
+      expect(await store.replaceSecret(id, 'nomi_api_key', 'v1.other', 'v2.new')).toBe(false);
+      expect(await store.getSecret(id, 'nomi_api_key')).toBe('v1.old');
+      expect(await store.replaceSecret(id, 'nomi_api_key', 'v1.old', 'v2.new')).toBe(true);
+      expect(await store.getSecret(id, 'nomi_api_key')).toBe('v2.new');
+      await store.clearSecrets(id);
+      expect(await store.replaceSecret(id, 'nomi_api_key', 'v2.new', 'v3.again')).toBe(false);
+      expect(await store.getSecret(id, 'nomi_api_key')).toBeUndefined();
+    });
+
     it('journals a message once and moves it only from the expected state', async () => {
       const { id } = await store.createBinding();
       const row = {
@@ -181,6 +193,24 @@ let pg: TestPostgres | undefined;
 const stores: PostgresStore[] = [];
 beforeAll(async () => { pg = await startPostgres(); }, 60_000);
 afterAll(async () => { for (const s of stores) await s.close(); await pg?.stop(); }, 30_000);
+
+describe('postgres pool', () => {
+  it('reports a dropped idle connection to its listener instead of crashing the process', async () => {
+    if (!pg) throw new Error('no postgres');
+    const errors: Error[] = [];
+    const store = new PostgresStore(pg.url, { onError: error => errors.push(error) });
+    stores.push(store);
+    await store.migrate();
+    await store.listBindings(['ready']);
+    const killer = new PostgresStore(pg.url);
+    stores.push(killer);
+    await (killer as unknown as { pool: { query(sql: string): Promise<unknown> } }).pool
+      .query('select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname = current_database()');
+    for (let i = 0; i < 40 && errors.length === 0; i += 1) await new Promise(resolve => setTimeout(resolve, 50));
+    expect(errors.length).toBeGreaterThan(0);
+    await expect(store.listBindings(['ready'])).resolves.toBeInstanceOf(Array);
+  });
+});
 
 describe('postgres', () => {
   it('runs when a local Postgres exists', () => {
