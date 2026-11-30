@@ -268,6 +268,21 @@ describe('iMessage loop', () => {
     expect(await h.store.getInbound(binding.id, 'p1')).toBeUndefined();
   });
 
+  it('fails a journal row that cannot be opened instead of letting it block every later text', async () => {
+    const h = harness();
+    const binding = await h.readyBinding();
+    const row = { bindingId: binding.id, replyChertId: null, replyChertState: null, outcome: null, attempts: 0, notBefore: null };
+    await h.store.insertInbound({ ...row, chertMessageId: 'bad-text', chertCreatedAt: new Date(T0), state: 'queued', textSealed: 'v1.broken', replySealed: null });
+    await h.store.insertInbound({ ...row, chertMessageId: 'bad-reply', chertCreatedAt: new Date(T0 + 1), state: 'reply_pending', textSealed: null, replySealed: 'v1.broken' });
+    h.setList([h.inbound('good', 'still here', T0 + 2)]);
+    await new MessageLoop(h.deps, binding).pollOnce();
+    expect(await h.store.getInbound(binding.id, 'bad-text')).toMatchObject({ state: 'failed', outcome: 'unreadable', textSealed: null });
+    expect(await h.store.getInbound(binding.id, 'bad-reply')).toMatchObject({ state: 'failed', outcome: 'unreadable', replySealed: null });
+    expect(h.asked).toEqual(['still here']);
+    expect(h.sent.map(s => s.text)).toEqual(['reply to still here']);
+    expect(h.logs.filter(l => l.includes('"journal_unreadable"'))).toHaveLength(2);
+  });
+
   it('writes no credential, phone number or message text to the log', async () => {
     const h = harness();
     const binding = await h.readyBinding();

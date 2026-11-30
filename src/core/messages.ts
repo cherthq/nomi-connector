@@ -1,6 +1,7 @@
 import { CHERT_MAX_TEXT, ChertError, last4, type ChertControl, type SharedMessage } from '../chert/control.js';
 import type { Logger } from '../log.js';
 import { NomiError, type NomiClient } from '../nomi/client.js';
+import { SealError } from '../seal.js';
 import type { Binding, InboundMessage, Store } from '../store/types.js';
 import type { Companions } from './companion.js';
 import type { Secrets } from './secrets.js';
@@ -354,7 +355,8 @@ export class MessageLoop {
       await this.needsAttention(binding, 'nomi_key_invalid');
       return false;
     }
-    const text = secrets.openBody(binding.id, message.chertMessageId, 'text', message.textSealed);
+    const text = await this.openOrFail(binding, message, 'text', message.textSealed);
+    if (text === undefined) return true;
     const pending = await store.transitionInbound(binding.id, message.chertMessageId, ['queued'],
       { state: 'nomi_pending', attempts: message.attempts + 1, notBefore: null });
     if (!pending) return true; // another writer moved it
@@ -418,6 +420,22 @@ export class MessageLoop {
   }
 
   /**
+   * Opens a journaled text or reply. One that cannot be opened (a seal key that is gone, a damaged row) fails its row,
+   * before anything reaches Nomi or Chert, so it cannot hold up every later text of the binding.
+   */
+  private async openOrFail(binding: Binding, message: InboundMessage, role: 'text' | 'reply', sealed: string): Promise<string | undefined> {
+    try {
+      return this.deps.secrets.openBody(binding.id, message.chertMessageId, role, sealed);
+    } catch (error) {
+      if (!(error instanceof SealError)) throw error;
+      await this.deps.store.transitionInbound(binding.id, message.chertMessageId, [message.state],
+        { state: 'failed', outcome: 'unreadable', textSealed: null, replySealed: null });
+      this.deps.log.error('journal_unreadable', { binding_id: binding.id, message_id: message.chertMessageId, role });
+      return undefined;
+    }
+  }
+
+  /**
    * Sends a reply that Nomi gave, with the key derived from the inbound text. A reply longer than one Chert text goes as
    * parts in order, each with that key plus its number; a retry sends every part again with the same keys, so Chert
    * drops the parts it already has and nothing is sent twice. The journal keeps the last part's Chert id and state.
@@ -431,7 +449,8 @@ export class MessageLoop {
       await this.needsAttention(binding, 'chert_key_invalid');
       return false;
     }
-    const reply = secrets.openBody(binding.id, message.chertMessageId, 'reply', message.replySealed);
+    const reply = await this.openOrFail(binding, message, 'reply', message.replySealed);
+    if (reply === undefined) return true;
     const parts = splitReply(reply);
     const key = `nomi-reply-${binding.id}-${message.chertMessageId}`;
     try {
