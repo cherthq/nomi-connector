@@ -91,7 +91,7 @@ Record a short demo only after these checks pass. Keep response delays represent
 
 ## 5a. Decisions taken in the implementation
 
-- **Messaging interface.** Trial and Shared lines have no iMessage webhook. The connector reads `GET /api/v1/shared-messages` every two seconds and replies with `POST /api/v1/shared-messages` and an idempotency key, using a project API key.
+- **Messaging interface.** Trial and Shared lines have no iMessage webhook. The connector reads `GET /api/v1/shared-messages` every second during a conversation and up to every ten seconds when quiet, and replies with `POST /api/v1/shared-messages` and an idempotency key, using a project API key.
 - **Call lifecycle.** The connector holds the project's connector binding over the relay, as `chert dev` does, with the credential from Chert's browser sign-in. It creates each call's LiveKit room itself and greets on the line's `bridge_ready`.
 - **Speech.** OpenAI transcription (`gpt-4o-mini-transcribe`) and speech (`gpt-4o-mini-tts`), with on-device voice activity detection. Measured with an instant stand-in reply: about 3 seconds from the end of the caller's speech to audible audio. About 1.5 seconds of that is a deliberate wait, so a sentence split by a pause is not sent to Nomi as two messages.
 - **Queue and retention.** One Nomi request at a time per companion. A busy Nomi is retried with back-off, up to 12 times. A text still waiting after 30 minutes is not sent. Message and reply bodies are kept sealed only until Nomi or Chert takes them.
