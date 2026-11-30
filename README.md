@@ -64,8 +64,9 @@ npm run build && node --env-file=.env dist/src/main.js
 Configuration is described in `.env.example`. Without `DATABASE_URL` state is kept in memory, which is only for local
 runs. Without the LiveKit and OpenAI settings the connector serves texts only.
 
-Deployment is one container (`Dockerfile`) with Postgres, run as exactly one replica (`railway.json`): a connector
-binding has one holder at a time.
+Deployment is one container (`Dockerfile`) with Postgres. Run exactly one replica with no deploy overlap, a health
+check on `/healthz`, and a short drain on stop: a connector binding has one holder at a time, and a stopping process
+closes its relay sockets first so the next one takes the line at once.
 
 ## Security
 

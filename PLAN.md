@@ -2,7 +2,7 @@
 
 Date: November 30, 2026
 
-Status: proposed; no implementation, deployment, or live-call validation completed.
+Status: implemented (see README.md). Deterministic tests, an end-to-end test against local fakes, and a live voice test on LiveKit pass. The supervised pilot with an owner's Nomi account and phone (section 4) is the open launch gate.
 
 ## 1. Outcome and product boundary
 
@@ -88,6 +88,15 @@ Record a short demo only after these checks pass. Keep response delays represent
 - What queue limits, timeout behavior, and retention periods are appropriate? Prefer minimal connector content retention; Nomi remains the conversation store.
 - Does Nomi's current API/account policy support the expected hosted usage and request volume? Confirm any partnership requirements before public launch.
 - What implementation changes are needed in the Chert console and hosting layer to make this a three-step product rather than a developer setup?
+
+## 5a. Decisions taken in the implementation
+
+- **Messaging interface.** Trial and Shared lines have no iMessage webhook. The connector reads `GET /api/v1/shared-messages` every two seconds and replies with `POST /api/v1/shared-messages` and an idempotency key, using a project API key.
+- **Call lifecycle.** The connector holds the project's connector binding over the relay, as `chert dev` does, with the credential from Chert's browser sign-in. It creates each call's LiveKit room itself and greets on the line's `bridge_ready`.
+- **Speech.** OpenAI transcription (`gpt-4o-mini-transcribe`) and speech (`gpt-4o-mini-tts`), with on-device voice activity detection. Measured with an instant stand-in reply: about 3 seconds from the end of the caller's speech to audible audio. About 1.5 seconds of that is a deliberate wait, so a sentence split by a pause is not sent to Nomi as two messages.
+- **Queue and retention.** One Nomi request at a time per companion. A busy Nomi is retried with back-off, up to 12 times. A text still waiting after 30 minutes is not sent. Message and reply bodies are kept sealed only until Nomi or Chert takes them.
+- **Console and hosting.** No control-plane, console or Mac change. One extra setup step remains: a Chert API key, because the browser sign-in credential may not use the Shared message routes. Allowing those two routes for that credential in the control plane would remove the step.
+- **Still open.** Nomi's policy for hosted use at volume, and who covers speech costs at scale.
 
 ## 6. Deployment scope
 

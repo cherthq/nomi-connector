@@ -8,8 +8,8 @@
  * by the thinking cue. It prints only timings and pass or fail, and removes the room at the end.
  *
  * Run: npx tsx scripts/voice-smoke.ts
- * Environment: LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, OPENAI_API_KEY (the names with a _CHERT suffix for
- * LiveKit and OPENAI_API_KEY_HOSTED are read too). VOICE_SMOKE_CLIP: where to cache the clip (default: a temp folder).
+ * Environment: LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, OPENAI_API_KEY. VOICE_SMOKE_CLIP: where to cache the clip
+ * (default: a temp folder). Set NODE_ENV=production to keep the LiveKit client's debug lines out of the output.
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -34,11 +34,11 @@ const CUE_MS = 800;
 
 const env = (...names: string[]) => names.map(name => process.env[name]).find(Boolean);
 const livekit = {
-  url: env('LIVEKIT_URL', 'LIVEKIT_URL_CHERT') ?? '',
-  apiKey: env('LIVEKIT_API_KEY', 'LIVEKIT_API_KEY_CHERT') ?? '',
-  apiSecret: env('LIVEKIT_API_SECRET', 'LIVEKIT_API_SECRET_CHERT') ?? '',
+  url: env('LIVEKIT_URL') ?? '',
+  apiKey: env('LIVEKIT_API_KEY') ?? '',
+  apiSecret: env('LIVEKIT_API_SECRET') ?? '',
 };
-const openaiKey = env('OPENAI_API_KEY', 'OPENAI_API_KEY_HOSTED') ?? '';
+const openaiKey = env('OPENAI_API_KEY') ?? '';
 const clipPath = process.env.VOICE_SMOKE_CLIP ?? join(tmpdir(), 'nomi-voice-smoke', 'caller-clip.pcm');
 
 const results: Record<string, number | string | boolean> = {};

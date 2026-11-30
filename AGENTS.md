@@ -26,7 +26,8 @@ variable at it.
 
 | Path | Role |
 | --- | --- |
-| `src/main.ts` | Wires everything and handles SIGTERM |
+| `src/main.ts` | Process entry: configuration, logger, SIGTERM |
+| `src/service.ts` | Wires the store, setup, message loops, line holders and web pages; the end-to-end test starts it |
 | `src/config.ts` | Every environment setting, validated at start |
 | `src/supervisor.ts` | One message loop per binding in setup or ready, one line holder per ready binding with calls |
 | `src/core/messages.ts` | The iMessage loop: poll, journal, Nomi, reply |
@@ -55,8 +56,8 @@ variable at it.
    assert this. Use the field names in `src/log.ts`; add an identifier to its allow list only when it is a UUID.
 7. **Disconnect blocks new work first** (state `disconnected`), then stops the line holder, revokes the connector
    binding, skips queued texts and removes the credentials.
-8. **One replica.** A connector binding has one holder; a second process would fence the first. Railway runs one
-   replica with no overlap.
+8. **One replica.** A connector binding has one holder; a second process would fence the first. The hosting service
+   runs one replica with no deploy overlap, set on the service itself (see README).
 
 ## Conventions
 
