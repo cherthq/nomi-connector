@@ -8,6 +8,12 @@
     "node": ">=22.12"
   },
   "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "check": "npm run typecheck && npm test && npm run build",
+    "dev": "tsc -p tsconfig.build.json && node --env-file=.env dist/src/main.js",
+    "preview": "tsx scripts/preview-pages.ts",
+    "smoke": "tsx scripts/smoke.ts",
+    "voice-smoke": "tsx scripts/voice-smoke.ts",
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",

@@ -64,10 +64,9 @@ plan limits apply independently: a free trial includes limited call minutes, and
 ## Run it
 
 ```sh
-cp .env.example .env      # fill CONNECTOR_SEAL_KEY at least
-npm ci
-npm test
-npm run build && node --env-file=.env dist/src/main.js
+npm run setup    # checks Node 22.12+, installs, creates .env with a random seal key
+npm run check    # typecheck, every test, build
+npm run dev      # the service on http://localhost:8080
 ```
 
 Configuration is described in `.env.example`. Without `DATABASE_URL` state is kept in memory, which is only for local
@@ -105,13 +104,13 @@ Both carry counts and codes only: no phone number, no Nomi name, no words, no cr
 **Smoke test after a deploy.**
 
 ```sh
-node scripts/smoke.ts https://connector.example.com
-OPERATOR_TOKEN=... node scripts/smoke.ts https://connector.example.com   # also checks the operator route with it
+npm run smoke -- https://connector.example.com
+OPERATOR_TOKEN=... npm run smoke -- https://connector.example.com   # also checks the operator route with it
 ```
 
 It checks health and readiness, the home page's content security policy and security headers, that a cross-origin
 POST to `/setup/start` is refused with 403, and that the operator routes answer 404 without the token. It prints PASS,
-FAIL or SKIP for each check, never the token, and exits 1 when a check fails. Node 22.18 or newer runs it directly.
+FAIL or SKIP for each check, never the token, and exits 1 when a check fails.
 
 **Rotating the seal key.** The highest key version seals; every configured version opens. To rotate from version 1 to 2:
 
@@ -148,13 +147,13 @@ See [AGENTS.md](AGENTS.md) for the layout, the commands, and the invariants the 
 original integration plan, with the decisions taken during the build in its section 5a.
 
 ```sh
-npm test                                   # unit, store (Postgres 16 when installed) and end-to-end tests
-node scripts/preview-pages.ts 4317         # every page with sample data at http://127.0.0.1:4317/
-LIVEKIT_URL=... LIVEKIT_API_KEY=... LIVEKIT_API_SECRET=... OPENAI_API_KEY=... npx tsx scripts/voice-smoke.ts
+npm run preview -- 4317    # every page with sample data at http://127.0.0.1:4317/
+npm run smoke -- <url>     # post-deploy checks against a running service
+npm run voice-smoke        # a real call room on LiveKit with a stand-in reply; needs the LiveKit and OpenAI settings
 ```
 
-The last line runs a real call room on a LiveKit project with a stand-in reply (no phone, no Nomi key) and prints
-timings only.
+Coding agents: [AGENTS.md](AGENTS.md) has the quickstart, recipes for common changes and the checklist before a pull
+request.
 
 ## References
 
