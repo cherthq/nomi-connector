@@ -8,6 +8,7 @@ import type { Logger } from '../log.js';
 import { compactSummary, type Ops } from '../ops.js';
 import type { Sealer } from '../seal.js';
 import type { SetupSession } from '../store/types.js';
+import { ASSET_CACHE, ASSETS } from './assets.js';
 import { renderNotFound, renderPage } from './pages.js';
 
 /**
@@ -122,6 +123,13 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
   app.get('/readyz', async c => {
     const readiness = ops ? await ops.ready() : { ok: false, store: 'error' as const };
     return c.json(readiness, readiness.ok ? 200 : 503);
+  });
+
+  /** The pages' own files, such as the Chert logo. Each URL carries a digest of the bytes, so a year of caching is safe. */
+  app.get('/assets/:name', c => {
+    const asset = ASSETS.get(c.req.path);
+    if (!asset) return c.notFound();
+    return c.body(asset.bytes, 200, { 'Content-Type': asset.contentType, 'Cache-Control': ASSET_CACHE });
   });
 
   app.get('/', async c => {

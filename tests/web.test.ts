@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { SAY, TRIAL_POLL_MS, TRIAL_SAY } from '../src/core/setup.js';
+import { SAY, TRIAL_POLL_MS, TRIAL_SAY, type SetupView } from '../src/core/setup.js';
+import type { AttentionReason } from '../src/store/types.js';
+import { ASSET_CACHE, LOGO } from '../src/web/assets.js';
+import { renderNotFound, renderPage } from '../src/web/pages.js';
 import {
   CHERT_ORIGIN, CREDENTIAL_PATTERN, harness, type Harness, LINE_NUMBER, NOMI_A, NOMI_KEY, OWNER_PHONE, PROJECT, ready, TOKENS,
 } from './helpers/setup-fakes.js';
@@ -410,5 +413,125 @@ describe('web security', () => {
     const h = harness();
     expect((await h.app.request('/nope')).status).toBe(404);
     expect((await h.app.request(`/avatar/${NOMI_A}`)).status).toBe(404);
+  });
+
+  it('serves the Chert logo from this origin, cached for a year under a URL with its digest', async () => {
+    const h = harness();
+    expect(LOGO.src).toMatch(/^\/assets\/chert-logo\.png\?v=[0-9a-f]{12}$/);
+    const res = await h.app.request(LOGO.src);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('image/png');
+    expect(res.headers.get('cache-control')).toBe(ASSET_CACHE);
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(res.headers.get('content-security-policy')).toContain("default-src 'none'");
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    expect([...bytes.subarray(0, 8)]).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    expect(bytes.byteLength).toBe(10_896);
+    const unknown = await h.app.request('/assets/other.png');
+    expect(unknown.status).toBe(404);
+    expect(unknown.headers.get('cache-control')).toBe('no-store');
+  });
+});
+
+describe('page markup', () => {
+  const NONCE = 'bm9uY2UtZm9yLXRlc3Rz';
+  const NOW = new Date('2026-11-30T12:00:00Z');
+  const NOMIS = [{ id: NOMI_A, name: 'Ava' }, { id: 'nomi-b', name: 'Juniper' }];
+  const view = (patch: Partial<SetupView>): SetupView => ({
+    step: 'start', notice: null, voice: true, signIn: null, trial: null, lineNumber: LINE_NUMBER, ownerLast4: '0100', nomi: null,
+    pairing: { active: false, expiresAt: null }, state: 'setup', reason: null, calls: 'unavailable', loginExpiresAt: null, limits: null, ...patch,
+  });
+  const REASONS: AttentionReason[] = ['nomi_key_invalid', 'nomi_missing', 'chert_login_expired', 'chert_key_invalid', 'line_unavailable', 'line_taken'];
+
+  /** Every step and status state, with or without calls, and the not found page. */
+  function pages(voice: boolean): Array<[string, string]> {
+    const status = (patch: Partial<SetupView>) => view({
+      voice, step: 'status', state: 'ready', calls: voice ? 'on' : 'off', nomi: { id: NOMI_A, name: 'Ava' }, loginExpiresAt: new Date('2026-12-03T00:00:00Z'), ...patch,
+    });
+    const views: Array<[string, SetupView]> = [
+      ['start', view({ voice, state: null, notice: 'The sign-in code ran out.' })],
+      ['signin', view({ voice, step: 'signin', signIn: { userCode: 'ABCD-EFGH', url: `${CHERT_ORIGIN}/cli/login?code=ABCD-EFGH`, expiresAt: new Date(NOW.getTime() + 600_000), intervalMs: 5000 } })],
+      ['trial_line', view({ voice, step: 'trial_line' })],
+      ['trial_verify', view({ voice, step: 'trial_verify', trial: { verificationUrl: `${CHERT_ORIGIN}/cli/onboarding?session=s&project=p`, expiresAt: null } })],
+      ['chert_key', view({ voice, step: 'chert_key' })],
+      ['nomi_key', view({ voice, step: 'nomi_key' })],
+      ['choose', view({ voice, step: 'choose' })],
+      ['phone', view({ voice, step: 'phone' })],
+      ['pair', view({ voice, step: 'pair', pairing: { active: true, expiresAt: new Date(NOW.getTime() + 600_000) } })],
+      ['status', status({})],
+      ...REASONS.map((reason): [string, SetupView] => [`status ${reason}`, status({ reason, state: reason.startsWith('line_') ? 'ready' : 'needs_attention', calls: 'unavailable' })]),
+      ['disconnected', view({ voice, step: 'disconnected', state: 'disconnected' })],
+    ];
+    return [
+      ...views.map(([name, v]): [string, string] => [name, renderPage({ view: v, nonce: NONCE, csrf: 'token', chertOrigin: CHERT_ORIGIN, now: NOW, nomis: NOMIS })]),
+      ['not found', renderNotFound(NONCE)],
+    ];
+  }
+
+  it('keeps every page inside the strict policy: a nonce on each script and style, no style attributes, handlers or outside loads', () => {
+    for (const [name, html] of [...pages(true), ...pages(false)]) {
+      expect((html.match(/<script\b/g) ?? []).length, name).toBe((html.match(new RegExp(`<script nonce="${NONCE}">`, 'g')) ?? []).length);
+      expect((html.match(/<style\b/g) ?? []).length, name).toBe(1);
+      expect(html, name).toContain(`<style nonce="${NONCE}">`);
+      expect(html, name).not.toMatch(/\sstyle=/);
+      expect(html, name).not.toMatch(/\son[a-z]+=/i);
+      expect(html, name).not.toMatch(/<link\b|@import|\ssrc="(https?:)?\/\//);
+      expect(html.match(/url\((?!#)/g), name).toBeNull();
+      expect(html, name).not.toMatch(/[\u2013\u2014]/);
+    }
+  });
+
+  it('shows the Chert logo, the theme switch and the art on every page', () => {
+    for (const [name, html] of pages(true)) {
+      expect(html, name).toContain(`<img src="${LOGO.src}" alt="Chert"`);
+      expect(html, name).toContain('<span class="brand-name">Nomi</span>');
+      expect(html, name).toContain('id="theme-toggle"');
+      expect(html, name).toContain('Your Nomi, on your phone.');
+      expect(html, name).toContain('<feTurbulence');
+    }
+  });
+
+  it('follows the system theme, lets the person switch it, and remembers the choice where storage works', () => {
+    const [, html] = pages(true)[0]!;
+    expect(html).toContain('@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;');
+    expect(html).toContain(':root[data-theme="dark"]{color-scheme:dark;');
+    expect(html).toMatch(/<head>[\s\S]*try\{var t=localStorage\.getItem\('nomi-theme'\)[\s\S]*\}catch\(e\)\{\}[\s\S]*<\/head>/);
+    expect(html).toContain("try { localStorage.setItem('nomi-theme', next); } catch (error)");
+    expect(html).toContain('@media (prefers-reduced-motion:reduce)');
+  });
+
+  it('gives every id once per page, so each label finds its own field', () => {
+    for (const [name, html] of [...pages(true), ...pages(false)]) {
+      const ids = [...html.matchAll(/\sid="([^"]+)"/g)].map(m => m[1]);
+      expect(ids.filter((id, i) => ids.indexOf(id) !== i), name).toEqual([]);
+      for (const [, target] of html.matchAll(/<label for="([^"]+)">/g)) expect(ids, `${name}: label for ${target}`).toContain(target);
+    }
+  });
+
+  it('numbers the setup steps, and says nothing about calls without voice', () => {
+    const expected: Record<string, number> = { signin: 1, trial_line: 1, trial_verify: 1, chert_key: 2, nomi_key: 3, choose: 4, phone: 5, pair: 5 };
+    for (const [name, html] of pages(true)) {
+      if (expected[name]) expect(html, name).toContain(`<p class="step">Step ${expected[name]} of 5</p>`);
+      else expect(html, name).not.toMatch(/Step \d of 5/);
+    }
+    for (const [name, html] of pages(false)) {
+      expect(html, name).not.toContain('FaceTime');
+      expect(html, name).not.toContain('facetime-audio:');
+      if (name !== 'not found') expect(html, name).toContain('Over iMessage, through a Chert line.');
+    }
+    expect(pages(true).find(([name]) => name === 'status')![1]).toContain('iMessage and FaceTime Audio, through a Chert line.');
+  });
+
+  it('offers a copy button for the pairing code, shown by the script only where the clipboard works', () => {
+    const pair = pages(true).find(([name]) => name === 'pair')![1];
+    expect(pair).toContain('<button type="button" class="btn secondary copy" id="pair-copy" hidden>');
+    expect(pair).toContain('<p class="code" id="pair-code" aria-live="polite"></p>');
+    expect(pair).toContain('if (copy && navigator.clipboard && window.isSecureContext)');
+  });
+
+  it('shows a refused key under its field and marks the field', () => {
+    const key = pages(true).find(([name]) => name === 'chert_key')![1];
+    expect(key).toMatch(/<input id="chert-key"[^>]*>\s*<p class="hint" id="chert-key-hint">[^<]*<\/p><\/div><p class="error" role="alert"><\/p><div class="actions">/);
+    expect(key).toContain("field.setAttribute('aria-invalid', 'true')");
   });
 });
