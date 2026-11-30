@@ -116,9 +116,13 @@ export interface SetupSession {
   /** Keyed digest of the pairing code the person texts from their phone. */
   pairingDigest: string | null;
   pairingExpiresAt: Date | null;
+  /** Sealed trial line request (Chert onboarding id, its state and the idempotency key), so a reload resumes it. */
+  onboardingSealed: string | null;
   expiresAt: Date;
   createdAt: Date;
 }
+
+export type SetupSessionPatch = Partial<Pick<SetupSession, 'deviceCodeSealed' | 'pairingDigest' | 'pairingExpiresAt' | 'onboardingSealed' | 'expiresAt'>>;
 
 export interface Store {
   migrate(): Promise<void>;
@@ -154,7 +158,7 @@ export interface Store {
 
   createSetupSession(bindingId: string, expiresAt: Date): Promise<SetupSession>;
   getSetupSession(id: string): Promise<SetupSession | undefined>;
-  updateSetupSession(id: string, patch: Partial<Pick<SetupSession, 'deviceCodeSealed' | 'pairingDigest' | 'pairingExpiresAt' | 'expiresAt'>>): Promise<SetupSession>;
+  updateSetupSession(id: string, patch: SetupSessionPatch): Promise<SetupSession>;
   deleteSetupSession(id: string): Promise<void>;
   findSetupSessionByPairing(pairingDigest: string): Promise<SetupSession | undefined>;
 }

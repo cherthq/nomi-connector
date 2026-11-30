@@ -1,6 +1,6 @@
 import pg from 'pg';
 import type {
-  Binding, BindingPatch, BindingState, CallPatch, CallRecord, InboundMessage, InboundPatch, InboundState, SecretName, SetupSession, Store,
+  Binding, BindingPatch, BindingState, CallPatch, CallRecord, InboundMessage, InboundPatch, InboundState, SecretName, SetupSession, SetupSessionPatch, Store,
 } from './types.js';
 
 /**
@@ -79,6 +79,10 @@ const MIGRATIONS: { version: number; sql: string }[] = [
       create index if not exists setup_sessions_pairing on setup_sessions (pairing_digest);
     `,
   },
+  {
+    version: 2,
+    sql: 'alter table setup_sessions add column if not exists onboarding_sealed text',
+  },
 ];
 
 const BINDING_COLUMNS: Record<keyof BindingPatch, string> = {
@@ -132,6 +136,7 @@ function toSession(row: Row): SetupSession {
   return {
     id: row.id as string, bindingId: row.binding_id as string, deviceCodeSealed: (row.device_code_sealed as string) ?? null,
     pairingDigest: (row.pairing_digest as string) ?? null, pairingExpiresAt: date(row.pairing_expires_at),
+    onboardingSealed: (row.onboarding_sealed as string) ?? null,
     expiresAt: new Date(row.expires_at as string), createdAt: new Date(row.created_at as string),
   };
 }
@@ -307,8 +312,11 @@ export class PostgresStore implements Store {
     return rows[0] ? toSession(rows[0]) : undefined;
   }
 
-  async updateSetupSession(id: string, patch: Partial<Pick<SetupSession, 'deviceCodeSealed' | 'pairingDigest' | 'pairingExpiresAt' | 'expiresAt'>>): Promise<SetupSession> {
-    const columns = { deviceCodeSealed: 'device_code_sealed', pairingDigest: 'pairing_digest', pairingExpiresAt: 'pairing_expires_at', expiresAt: 'expires_at' };
+  async updateSetupSession(id: string, patch: SetupSessionPatch): Promise<SetupSession> {
+    const columns: Record<keyof SetupSessionPatch, string> = {
+      deviceCodeSealed: 'device_code_sealed', pairingDigest: 'pairing_digest', pairingExpiresAt: 'pairing_expires_at',
+      onboardingSealed: 'onboarding_sealed', expiresAt: 'expires_at',
+    };
     const { sql, values } = assignments(patch, columns, 2);
     if (sql.length === 0) {
       const session = await this.getSetupSession(id);

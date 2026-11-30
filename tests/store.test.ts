@@ -83,6 +83,10 @@ function contract(name: string, make: () => Promise<Store>) {
       const session = await store.createSetupSession(id, new Date(Date.now() + 3_600_000));
       await store.updateSetupSession(session.id, { pairingDigest: 'digest-1', pairingExpiresAt: new Date(Date.now() + 900_000) });
       expect((await store.findSetupSessionByPairing('digest-1'))?.id).toBe(session.id);
+      expect(session.onboardingSealed).toBeNull();
+      expect((await store.updateSetupSession(session.id, { onboardingSealed: 'sealed-trial' })).onboardingSealed).toBe('sealed-trial');
+      expect((await store.getSetupSession(session.id))?.onboardingSealed).toBe('sealed-trial');
+      expect((await store.updateSetupSession(session.id, { onboardingSealed: null })).onboardingSealed).toBeNull();
       await store.deleteSetupSession(session.id);
       expect(await store.getSetupSession(session.id)).toBeUndefined();
       expect(await store.getSetupSession('not-a-uuid')).toBeUndefined();

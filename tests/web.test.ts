@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { SAY } from '../src/core/setup.js';
-import { CREDENTIAL_PATTERN, harness, type Harness, LINE_NUMBER, NOMI_A, NOMI_KEY, OWNER_PHONE, ready, TOKENS } from './helpers/setup-fakes.js';
+import { SAY, TRIAL_POLL_MS, TRIAL_SAY } from '../src/core/setup.js';
+import {
+  CHERT_ORIGIN, CREDENTIAL_PATTERN, harness, type Harness, LINE_NUMBER, NOMI_A, NOMI_KEY, OWNER_PHONE, PROJECT, ready, TOKENS,
+} from './helpers/setup-fakes.js';
 
 const OWNER_MASK = '•••0100';
 const OPERATOR_TOKEN = 'operator-token-for-tests-0123456789abcdef';
@@ -180,6 +182,81 @@ describe('setup over HTTP', () => {
   });
 });
 
+describe('free trial line over HTTP', () => {
+  it('offers a trial line to a project without one, links to the verification, and moves on once the phone is verified', async () => {
+    const h = harness({ voice: true });
+    h.chert.lines = [];
+    const b = new Browser(h);
+    await signInOverHttp(h, b, 'trial_line');
+    let page = await b.get('/');
+    expect(page.text).toContain('data-step="trial_line"');
+    expect(page.text).toContain('data-poll="0"');
+    expect(page.text).toContain('Step 1 of 5');
+    expect(page.text).toContain('Get a free trial line');
+    expect(page.text).toContain('A free trial line is for trying your Nomi on Chert.');
+    expect(page.text).toContain('only within 24 hours of the last text from that phone');
+    expect(page.text).toContain('Call minutes on a trial are limited.');
+    expect(page.text).toContain('data-post="/setup/trial-line"');
+    expect(page.text).toContain('>Get a trial line</button>');
+    expect(page.text).not.toMatch(/[\u2013\u2014]/);
+
+    expect((await b.post('/setup/trial-line')).json).toEqual({ ok: true });
+    const id = [...h.chert.onboardings.keys()][0]!;
+    page = await b.get('/');
+    expect(page.text).toContain('data-step="trial_verify"');
+    expect(page.text).toContain('data-poll="3000"');
+    expect(page.text).toContain('Verify your phone on Chert');
+    expect(page.text).toContain(`href="${CHERT_ORIGIN}/cli/onboarding?session=${id}&amp;project=${PROJECT}"`);
+    expect(page.text).not.toMatch(/[\u2013\u2014]/);
+    expect(JSON.parse((await b.get('/setup/status.json')).text).step).toBe('trial_verify');
+    // A reload resumes the same request.
+    expect((await b.get('/')).text).toContain(`session=${id}`);
+
+    h.chert.setOnboardings('ready');
+    h.advance(TRIAL_POLL_MS);
+    expect(JSON.parse((await b.get('/setup/status.json')).text).step).toBe('chert_key');
+    page = await b.get('/');
+    expect(page.text).toContain('data-step="chert_key"');
+    expect(page.text).toContain('Create API key');
+    expect(h.chert.find('POST', '/api/v1/onboarding')).toHaveLength(1);
+
+    expectNoSecrets(b.seen);
+    expectNoSecrets(h.logs, [LINE_NUMBER]);
+  });
+
+  it('answers a refusal with its sentence, and leaves calls out of the facts without voice', async () => {
+    const h = harness();
+    h.chert.lines = [];
+    const b = new Browser(h);
+    await signInOverHttp(h, b, 'trial_line');
+    const page = await b.get('/');
+    expect(page.text).not.toContain('Call minutes');
+    h.chert.onboardingRefusal = { status: 402, code: 'shared_trial_exhausted' };
+    const res = await b.post('/setup/trial-line');
+    expect(res.res.status).toBe(409);
+    expect(res.json).toEqual({ ok: false, error: TRIAL_SAY.exhausted });
+    h.chert.onboardingRefusal = { status: 503, code: 'shared_no_capacity' };
+    const busy = await b.post('/setup/trial-line');
+    expect(busy.res.status).toBe(503);
+    expect(busy.json).toEqual({ ok: false, error: TRIAL_SAY.noCapacity });
+    expect((await b.get('/')).text).toContain('data-step="trial_line"');
+    expectNoSecrets(b.seen);
+  });
+
+  it('shows the sentence of an ended request on the trial line offer', async () => {
+    const h = harness();
+    h.chert.lines = [];
+    const b = new Browser(h);
+    await signInOverHttp(h, b, 'trial_line');
+    await b.post('/setup/trial-line');
+    h.chert.setOnboardings('expired');
+    expect(JSON.parse((await b.get('/setup/status.json')).text).step).toBe('trial_line');
+    const page = await b.get('/');
+    expect(page.text).toContain('data-step="trial_line"');
+    expect(page.text).toContain(SAY.trialEnded);
+  });
+});
+
 describe('web security', () => {
   it('sets strict headers with a nonce on every page', async () => {
     const h = harness({ publicOrigin: 'https://nomi.example.test' });
@@ -244,6 +321,24 @@ describe('web security', () => {
     expect((await b.post('/disconnect', {}, { csrf: null })).res.status).toBe(403);
     expect(await h.store.getSecret((await h.store.listBindings(['setup']))[0]!.id, 'chert_api_key')).toBeUndefined();
     expect((await b.post('/setup/chert-key', { key: TOKENS.apiKey })).res.status).toBe(200);
+  });
+
+  it('refuses a trial line POST without this origin or the session form token', async () => {
+    const h = harness();
+    h.chert.lines = [];
+    const b = new Browser(h);
+    await signInOverHttp(h, b, 'trial_line');
+    for (const origin of [null, 'https://elsewhere.example', 'null', 'http://localhost:8080/']) {
+      const res = await b.post('/setup/trial-line', {}, { origin });
+      expect(res.res.status).toBe(403);
+      expect(res.json.ok).toBe(false);
+    }
+    for (const csrf of [null, 'A'.repeat(43)]) expect((await b.post('/setup/trial-line', {}, { csrf })).res.status).toBe(403);
+    const anonymous = await h.app.request('/setup/trial-line', { method: 'POST', headers: { origin: h.config.publicOrigin } });
+    expect(anonymous.status).toBe(401);
+    expect(h.chert.find('POST', '/api/v1/onboarding')).toHaveLength(0);
+    expect((await b.post('/setup/trial-line')).res.status).toBe(200);
+    expect(h.chert.find('POST', '/api/v1/onboarding')).toHaveLength(1);
   });
 
   it('refuses a tampered or forged cookie', async () => {

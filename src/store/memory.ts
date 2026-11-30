@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type {
-  Binding, BindingPatch, BindingState, CallPatch, CallRecord, InboundMessage, InboundPatch, InboundState, SecretName, SetupSession, Store,
+  Binding, BindingPatch, BindingState, CallPatch, CallRecord, InboundMessage, InboundPatch, InboundState, SecretName, SetupSession, SetupSessionPatch, Store,
 } from './types.js';
 
 /** State in memory, for tests and local runs. Same behaviour as the Postgres store, including the forward-only moves. */
@@ -113,7 +113,8 @@ export class MemoryStore implements Store {
 
   async createSetupSession(bindingId: string, expiresAt: Date): Promise<SetupSession> {
     const session: SetupSession = {
-      id: randomUUID(), bindingId, deviceCodeSealed: null, pairingDigest: null, pairingExpiresAt: null, expiresAt, createdAt: new Date(),
+      id: randomUUID(), bindingId, deviceCodeSealed: null, pairingDigest: null, pairingExpiresAt: null, onboardingSealed: null, expiresAt,
+      createdAt: new Date(),
     };
     this.sessions.set(session.id, session);
     return { ...session };
@@ -124,7 +125,7 @@ export class MemoryStore implements Store {
     return session ? { ...session } : undefined;
   }
 
-  async updateSetupSession(id: string, patch: Partial<Pick<SetupSession, 'deviceCodeSealed' | 'pairingDigest' | 'pairingExpiresAt' | 'expiresAt'>>): Promise<SetupSession> {
+  async updateSetupSession(id: string, patch: SetupSessionPatch): Promise<SetupSession> {
     const session = this.sessions.get(id);
     if (!session) throw new Error('setup session not found');
     const next = { ...session, ...patch };

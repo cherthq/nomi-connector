@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { PAIRING_ALPHABET, PAIRING_TTL_MS, SAY, SetupError, STATUS_SESSION_MS, pairingCandidates } from '../src/core/setup.js';
-import { fieldAad } from '../src/seal.js';
 import {
-  atPair, atPhone, CREDENTIAL_PATTERN, harness, LINE, NOMI_A, NOMI_B, NOMI_KEY, OWNER_PHONE, PROJECT, ready, signedIn, TOKENS,
+  PAIRING_ALPHABET, PAIRING_TTL_MS, SAY, SetupError, STATUS_SESSION_MS, TRIAL_POLL_MS, TRIAL_SAY, pairingCandidates,
+} from '../src/core/setup.js';
+import { fieldAad } from '../src/seal.js';
+import type { SetupSession } from '../src/store/types.js';
+import {
+  atPair, atPhone, atTrial, CHERT_ORIGIN, CREDENTIAL_PATTERN, harness, type Harness, LINE, LINE_NUMBER, NOMI_A, NOMI_B, NOMI_KEY,
+  ONBOARDING_EXPIRES, OWNER_PHONE, PROJECT, ready, signedIn, TOKENS,
 } from './helpers/setup-fakes.js';
 
 const OWNER_MASK = '•••0100';
@@ -78,19 +82,25 @@ describe('sign in with Chert', () => {
     expect(view).toMatchObject({ step: 'start', notice: SAY.role });
   });
 
-  it('explains a project without a line, with an offline line, and without a Shared or trial plan', async () => {
-    for (const [arrange, message] of [
-      [(h: ReturnType<typeof harness>) => { h.chert.lines = []; }, SAY.noLine],
-      [(h: ReturnType<typeof harness>) => { h.chert.lines[0].status = 'offline'; }, SAY.lineOffline],
-      [(h: ReturnType<typeof harness>) => { h.chert.allowance = { shared: false, plan: null }; }, SAY.noPlan],
-    ] as const) {
+  it('sends a project without a line, with only an offline line, or without a Shared allocation to the trial line step', async () => {
+    for (const arrange of [
+      (h: Harness) => { h.chert.lines = []; },
+      (h: Harness) => { h.chert.lines[0].status = 'offline'; },
+      (h: Harness) => { h.chert.allowance = { shared: false, plan: null }; },
+    ]) {
       const h = harness();
       arrange(h);
       const session = await h.setup.startSignIn(undefined);
       h.chert.login = 'approved';
-      expect(await h.setup.pollSignIn(session)).toEqual({ status: 'refused', message });
-      expect(await h.store.getSecret(session.bindingId, 'chert_login')).toBeUndefined();
-      expect((await h.store.getBinding(session.bindingId))!.chertProjectId).toBeNull();
+      const result = await h.setup.pollSignIn(session);
+      expect(result.status).toBe('approved');
+      if (result.status !== 'approved') return;
+      expect(await h.store.getBinding(result.session.bindingId)).toMatchObject({ state: 'setup', chertProjectId: PROJECT, chertLineId: null, lineNumber: null });
+      expect(await h.secrets.get(result.session.bindingId, 'chert_login')).toBe(TOKENS.login);
+      expect(await h.setup.view(result.session)).toMatchObject({ step: 'trial_line', notice: null, trial: null });
+      // The API key step stays closed until the project has a line, and nothing is asked of Chert before the person does.
+      expect((await refusal(h.setup.setChertApiKey(result.session, TOKENS.apiKey))).code).toBe('wrong_step');
+      expect(h.chert.find('POST', '/api/v1/onboarding')).toHaveLength(0);
     }
   });
 
@@ -395,5 +405,229 @@ describe('fixes and disconnect', () => {
     expect(all).not.toMatch(CREDENTIAL_PATTERN);
     for (const secret of [NOMI_KEY, OWNER_PHONE, '4155550100', TOKENS.login, TOKENS.apiKey]) expect(all).not.toContain(secret);
     if (/[A-Z]/.test(code.code)) expect(all).not.toContain(code.code);
+  });
+});
+
+describe('free trial line', () => {
+  const latest = async (h: Harness, session: SetupSession) => (await h.store.getSetupSession(session.id))!;
+  const viewOf = async (h: Harness, session: SetupSession) => h.setup.view(await latest(h, session));
+  const starts = (h: Harness) => h.chert.find('POST', '/api/v1/onboarding');
+
+  it('starts a request, waits for the phone verification, then stores the line and opens the API key step', async () => {
+    const h = harness();
+    const session = await atTrial(h);
+    await h.setup.startTrial(session);
+    expect(starts(h)).toHaveLength(1);
+    expect(starts(h)[0]).toMatchObject({ auth: `Bearer ${TOKENS.login}`, project: PROJECT, body: {} });
+    expect(starts(h)[0]!.idempotency).toMatch(/^nomi-trial-[A-Za-z0-9_-]{43}$/);
+    const id = [...h.chert.onboardings.keys()][0]!;
+    expect(await viewOf(h, session)).toMatchObject({
+      step: 'trial_verify', trial: { verificationUrl: `${CHERT_ORIGIN}/cli/onboarding?session=${id}&project=${PROJECT}`, expiresAt: new Date(ONBOARDING_EXPIRES) },
+    });
+    // Kept sealed on the session, so a reload resumes it; the line waits for the verification.
+    const stored = await latest(h, session);
+    expect(stored.onboardingSealed).toBeTruthy();
+    expect(stored.onboardingSealed).not.toContain(id);
+    expect((await h.store.getBinding(session.bindingId))!.chertLineId).toBeNull();
+
+    await h.setup.pollTrial(await latest(h, session));
+    expect((await viewOf(h, session)).step).toBe('trial_verify');
+    // Within the poll interval Chert is not asked again.
+    h.chert.setOnboardings('ready');
+    await h.setup.pollTrial(await latest(h, session));
+    expect(h.chert.find('GET', `/api/v1/onboarding/${id}`)).toHaveLength(1);
+    expect((await viewOf(h, session)).step).toBe('trial_verify');
+
+    h.advance(TRIAL_POLL_MS);
+    await h.setup.pollTrial(await latest(h, session));
+    expect(h.chert.find('GET', `/api/v1/onboarding/${id}`)).toHaveLength(2);
+    expect(await h.store.getBinding(session.bindingId)).toMatchObject({ state: 'setup', chertLineId: LINE, lineNumber: LINE_NUMBER });
+    expect((await latest(h, session)).onboardingSealed).toBeNull();
+    expect(await viewOf(h, session)).toMatchObject({ step: 'chert_key', trial: null, notice: null });
+    // From here setup runs as for a project that had a line.
+    await h.setup.setChertApiKey(session, TOKENS.apiKey);
+    expect((await viewOf(h, session)).step).toBe('nomi_key');
+  });
+
+  it('moves on at once when Chert answers the start with a verified request', async () => {
+    const h = harness();
+    const session = await atTrial(h);
+    // A request made earlier with the same key (for example before a lost answer) was verified meanwhile.
+    h.chert.dropAnswer = call => call.path === '/api/v1/onboarding';
+    expect((await refusal(h.setup.startTrial(session))).message).toBe(SAY.chertUnreachable);
+    h.chert.dropAnswer = () => false;
+    h.chert.setOnboardings('complete');
+    await h.setup.startTrial(await latest(h, session));
+    expect(await h.store.getBinding(session.bindingId)).toMatchObject({ chertLineId: LINE, lineNumber: LINE_NUMBER });
+    expect((await viewOf(h, session)).step).toBe('chert_key');
+  });
+
+  it('keeps one idempotency key across a refusal, a lost answer and a second click', async () => {
+    const h = harness();
+    const session = await atTrial(h);
+    h.chert.onboardingRefusal = { status: 503, code: 'shared_no_capacity' };
+    expect((await refusal(h.setup.startTrial(session))).message).toBe(TRIAL_SAY.noCapacity);
+    h.chert.onboardingRefusal = null;
+    let dropped = 0;
+    h.chert.dropAnswer = call => call.path === '/api/v1/onboarding' && (dropped += 1) === 1;
+    expect((await refusal(h.setup.startTrial(await latest(h, session)))).message).toBe(SAY.chertUnreachable);
+    // Chert made the request; only its answer was lost.
+    expect(h.chert.onboardings.size).toBe(1);
+    await h.setup.startTrial(await latest(h, session));
+    await h.setup.startTrial(await latest(h, session));
+    const keys = starts(h).map(c => c.idempotency);
+    expect(keys).toHaveLength(4);
+    expect(new Set(keys).size).toBe(1);
+    expect(h.chert.onboardings.size).toBe(1);
+    expect((await viewOf(h, session)).step).toBe('trial_verify');
+    // Another setup session has its own key.
+    const other = harness();
+    await other.setup.startTrial(await atTrial(other));
+    expect(other.chert.find('POST', '/api/v1/onboarding')[0]!.idempotency).not.toBe(keys[0]);
+  });
+
+  it('shows one plain, self-serve sentence for each refusal, and a general one for anything else', async () => {
+    const cases: Array<[number, string, string]> = [
+      [402, 'shared_trial_exhausted', TRIAL_SAY.exhausted],
+      [402, 'trial_exhausted', TRIAL_SAY.exhausted],
+      [409, 'shared_project_has_dedicated_line', TRIAL_SAY.dedicated],
+      [503, 'shared_no_capacity', TRIAL_SAY.noCapacity],
+      [503, 'shared_trial_unconfigured', TRIAL_SAY.unconfigured],
+      [503, 'shared_pool_unavailable', TRIAL_SAY.poolUnavailable],
+      [409, 'shared_allocation_unavailable', TRIAL_SAY.allocationBusy],
+      [403, 'shared_trial_auth_required', TRIAL_SAY.confirmEmail],
+      [403, 'onboarding_forbidden', TRIAL_SAY.role],
+      [401, 'unauthorized', TRIAL_SAY.signIn],
+      [400, 'something_new', TRIAL_SAY.failed],
+      [422, 'constructor', TRIAL_SAY.failed],
+    ];
+    const h = harness();
+    const session = await atTrial(h);
+    for (const [status, code, sentence] of cases) {
+      h.chert.onboardingRefusal = { status, code };
+      const error = await refusal(h.setup.startTrial(await latest(h, session)));
+      expect(error.code).toBe('trial_refused');
+      expect(error.message).toBe(sentence);
+    }
+    for (const sentence of Object.values(TRIAL_SAY)) {
+      expect(sentence).not.toMatch(/contact|support|reach out|we set|sets up|[\u2013\u2014]/i);
+    }
+    expect(await h.store.getBinding(session.bindingId)).toMatchObject({ state: 'setup', chertLineId: null });
+    expect((await viewOf(h, session)).step).toBe('trial_line');
+  });
+
+  it('refuses a trial line for a project with a dedicated line', async () => {
+    const h = harness();
+    // A dedicated line is usable, but the project has no Shared allocation.
+    h.chert.allowance = { shared: false, plan: null };
+    h.chert.onboardingRefusal = { status: 409, code: 'shared_project_has_dedicated_line' };
+    const session = await signedIn(h);
+    expect((await viewOf(h, session)).step).toBe('trial_line');
+    const error = await refusal(h.setup.startTrial(session));
+    expect(error).toMatchObject({ code: 'trial_refused', message: TRIAL_SAY.dedicated, status: 409 });
+    expect(await h.store.getBinding(session.bindingId)).toMatchObject({ chertLineId: null });
+    expect((await viewOf(h, session)).step).toBe('trial_line');
+  });
+
+  it('restarts an expired or cancelled request with a new key', async () => {
+    const h = harness();
+    const session = await atTrial(h);
+    await h.setup.startTrial(session);
+    h.chert.setOnboardings('expired');
+    await h.setup.pollTrial(await latest(h, session));
+    expect(await viewOf(h, session)).toMatchObject({ step: 'trial_line', notice: SAY.trialEnded, trial: null });
+
+    await h.setup.startTrial(await latest(h, session));
+    const [first, second] = starts(h).map(c => c.idempotency);
+    expect(second).not.toBe(first);
+    expect(h.chert.onboardings.size).toBe(2);
+    expect(await viewOf(h, session)).toMatchObject({ step: 'trial_verify', notice: null });
+
+    // Chert answers a repeated start with the request it cancelled: the person is asked to start again, with a new key.
+    h.chert.setOnboardings('cancelled');
+    expect((await refusal(h.setup.startTrial(await latest(h, session)))).message).toBe(SAY.trialEnded);
+    expect(starts(h)[2]!.idempotency).toBe(second);
+    await h.setup.startTrial(await latest(h, session));
+    expect(new Set(starts(h).map(c => c.idempotency)).size).toBe(3);
+
+    // A request still waiting when it runs out is offered again without asking Chert, then gets a new key.
+    h.advance(Date.parse(ONBOARDING_EXPIRES) - h.now().getTime());
+    expect((await viewOf(h, session)).step).toBe('trial_line');
+    await h.setup.startTrial(await latest(h, session));
+    expect(new Set(starts(h).map(c => c.idempotency)).size).toBe(4);
+  });
+
+  it('offers a new request when Chert no longer knows the waiting one', async () => {
+    const h = harness();
+    const session = await atTrial(h);
+    await h.setup.startTrial(session);
+    h.chert.onboardings.clear();
+    await h.setup.pollTrial(await latest(h, session));
+    expect(await viewOf(h, session)).toMatchObject({ step: 'trial_line', notice: SAY.trialEnded });
+  });
+
+  it('waits with a sentence while the verified line is not online, then moves on', async () => {
+    const h = harness();
+    const session = await atTrial(h);
+    await h.setup.startTrial(session);
+    h.chert.lines[0].status = 'offline';
+    h.chert.setOnboardings('ready');
+    await h.setup.pollTrial(await latest(h, session));
+    expect(await viewOf(h, session)).toMatchObject({ step: 'trial_verify', notice: SAY.trialLineOffline });
+    expect((await h.store.getBinding(session.bindingId))!.chertLineId).toBeNull();
+    h.chert.lines[0].status = 'available';
+    h.advance(TRIAL_POLL_MS);
+    await h.setup.pollTrial(await latest(h, session));
+    expect(await viewOf(h, session)).toMatchObject({ step: 'chert_key', notice: null });
+  });
+
+  it('keeps a person who signs in again during the verification on the verification', async () => {
+    const h = harness();
+    const session = await atTrial(h);
+    await h.setup.startTrial(session);
+    // The fake lists the trial line from the start of the request, before the phone is verified.
+    expect(h.chert.lines).toHaveLength(1);
+    const again = await h.setup.startSignIn(await latest(h, session));
+    expect(again.id).toBe(session.id);
+    h.chert.login = 'approved';
+    const result = await h.setup.pollSignIn(again);
+    expect(result.status).toBe('approved');
+    if (result.status !== 'approved') return;
+    expect(result.session.id).toBe(session.id);
+    expect((await h.store.getBinding(session.bindingId))!.chertLineId).toBeNull();
+    expect((await viewOf(h, session)).step).toBe('trial_verify');
+  });
+
+  it('never keeps a verification link on another origin', async () => {
+    const h = harness();
+    const session = await atTrial(h);
+    h.chert.verificationOrigin = 'https://elsewhere.example';
+    expect((await refusal(h.setup.startTrial(session))).message).toBe(TRIAL_SAY.failed);
+    expect(await viewOf(h, session)).toMatchObject({ step: 'trial_line', trial: null });
+  });
+
+  it('opens no trial step for a project that has a line, nor before the sign-in', async () => {
+    const h = harness();
+    const session = await signedIn(h);
+    expect((await refusal(h.setup.startTrial(session))).code).toBe('wrong_step');
+    const fresh = await h.setup.startSignIn(undefined);
+    expect((await refusal(h.setup.startTrial(fresh))).code).toBe('wrong_step');
+    expect(h.chert.find('POST', '/api/v1/onboarding')).toHaveLength(0);
+  });
+
+  it('logs no credential, phone number or verification link', async () => {
+    const h = harness();
+    const session = await atTrial(h);
+    h.chert.onboardingRefusal = { status: 503, code: 'shared_no_capacity' };
+    await refusal(h.setup.startTrial(session));
+    h.chert.onboardingRefusal = null;
+    await h.setup.startTrial(await latest(h, session));
+    h.chert.setOnboardings('ready');
+    await h.setup.pollTrial(await latest(h, session));
+    const all = h.logs.join('\n');
+    expect(all).toContain('setup_trial_line_ready');
+    expect(all).toContain('shared_no_capacity');
+    expect(all).not.toMatch(CREDENTIAL_PATTERN);
+    for (const secret of [TOKENS.login, LINE_NUMBER, '6505550123', '/cli/onboarding', 'nomi-trial-']) expect(all).not.toContain(secret);
   });
 });

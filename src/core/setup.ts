@@ -1,5 +1,7 @@
 import { randomInt, timingSafeEqual } from 'node:crypto';
-import { ChertError, last4, normalizePhone, type Allowance, type ChertControl, type Line, type LoginPoll, type LoginStart } from '../chert/control.js';
+import {
+  ChertError, last4, normalizePhone, type Allowance, type ChertControl, type Line, type LoginPoll, type LoginStart, type Onboarding,
+} from '../chert/control.js';
 import { voiceAvailable, type Config } from '../config.js';
 import type { Logger } from '../log.js';
 import { NomiError, type Nomi, type NomiClient } from '../nomi/client.js';
@@ -8,8 +10,9 @@ import type { AttentionReason, Binding, BindingPatch, BindingState, SecretName, 
 import type { Secrets } from './secrets.js';
 
 /**
- * The setup and status flow, without HTTP. A person signs in with Chert (device login), adds a Chert project API key and
- * a Nomi API key, chooses a Nomi, and pairs a phone by texting a short code to the line. Then the binding is ready.
+ * The setup and status flow, without HTTP. A person signs in with Chert (device login), gets a free trial line when the
+ * project has no line it can use, adds a Chert project API key and a Nomi API key, chooses a Nomi, and pairs a phone by
+ * texting a short code to the line. Then the binding is ready.
  *
  * Everything secret is sealed through `Secrets`; nothing here logs or returns a credential, a phone number or a text.
  * One process serves the connector, so concurrent steps of one session or one binding are serialized in memory.
@@ -21,10 +24,14 @@ export const PAIRING_TTL_MS = 15 * 60_000;
 /** No 0, O, 1, I or L: nothing a person can misread when typing it on a phone. */
 export const PAIRING_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 export const PAIRING_LENGTH = 6;
+/** How often the setup page may ask Chert whether the phone of a trial line request was verified. */
+export const TRIAL_POLL_MS = 2_000;
 export const CONNECTOR_NAME = 'nomi-connector';
 export const DEVICE_NAME = 'Nomi connector';
 
 const USABLE_LINE = new Set(['available', 'busy']);
+/** Onboarding states in which the phone is verified and the line is the project's. */
+const TRIAL_VERIFIED = new Set<Onboarding['status']>(['ready', 'demo_running', 'complete']);
 const MANAGER_ROLES = new Set(['owner', 'admin']);
 /** Reasons that only stop calls. A binding with one of them still serves texts. */
 const CALL_REASONS = new Set<AttentionReason>(['line_taken', 'line_unavailable', 'chert_login_expired']);
@@ -51,15 +58,63 @@ export const SAY = {
   signInExpired: 'The sign-in code expired before it was approved. Start again to get a new code.',
   signInFailed: 'Chert could not finish the sign-in. Start again.',
   role: 'Only an owner or admin of a Chert project can link a Nomi. Sign in again with an owner or admin account.',
-  noPlan: 'This Chert project is not on the Shared plan or a free trial, so it cannot text your Nomi. Choose a plan in Chert, then sign in here again.',
-  noLine: 'This Chert project has no line yet. Get a line in Chert, then sign in here again.',
-  lineOffline: 'Your Chert line is offline right now. Sign in again in a few minutes.',
+  trialEnded: 'That trial line request ended before your phone was verified. Choose Get a trial line to start again.',
+  trialLineOffline: 'Your phone is verified, but your trial line is not online yet. This page moves on by itself once it is.',
   chertKeyFormat: 'That is not a Chert project API key. Copy the whole key from the Developer page in Chert.',
   nomiKeyFormat: 'That does not look like a Nomi API key. In the Nomi app, open Profile, then Integrations, and copy the key.',
   nomiNone: 'This Nomi account has no Nomis yet. Create one in the Nomi app, then try again.',
   nomiNotInAccount: 'That Nomi is not in your Nomi account. Choose one from the list.',
   phoneInvalid: 'Enter the full number with its country code, starting with +.',
 } as const;
+
+/** Why Chert gave no trial line, as sentences the person can act on alone. */
+export const TRIAL_SAY = {
+  exhausted: 'This Chert account already used its free trial. Choose a plan for this project in Chert, then sign in here again.',
+  dedicated: 'This Chert project has a dedicated line, so it cannot get a trial line. Sign in again and choose another project, or create a new one.',
+  noCapacity: 'Every trial line is in use right now. Try again in a little while.',
+  unconfigured: 'Free trial lines are not offered right now. Choose a plan in Chert, or try again later.',
+  poolUnavailable: 'Trial lines are not available right now. Try again in a few minutes.',
+  allocationBusy: 'Your trial line is not ready yet. Try again in a moment.',
+  confirmEmail: 'Confirm the email address of your Chert account first, then choose Get a trial line again.',
+  role: 'Only an owner or admin of this Chert project can get a trial line. Sign in again with an owner or admin account.',
+  signIn: 'Your Chert sign-in no longer works. Sign in with Chert again.',
+  failed: 'Chert could not give this project a trial line right now. Try again in a moment.',
+} as const;
+
+const TRIAL_REFUSALS = new Map<string, string>([
+  ['shared_trial_exhausted', TRIAL_SAY.exhausted],
+  ['trial_exhausted', TRIAL_SAY.exhausted],
+  ['shared_project_has_dedicated_line', TRIAL_SAY.dedicated],
+  ['shared_no_capacity', TRIAL_SAY.noCapacity],
+  ['shared_trial_unconfigured', TRIAL_SAY.unconfigured],
+  ['shared_pool_unavailable', TRIAL_SAY.poolUnavailable],
+  ['shared_allocation_unavailable', TRIAL_SAY.allocationBusy],
+  ['shared_trial_auth_required', TRIAL_SAY.confirmEmail],
+  ['onboarding_forbidden', TRIAL_SAY.role],
+  ['shared_forbidden', TRIAL_SAY.role],
+  ['shared_allocation_forbidden', TRIAL_SAY.role],
+]);
+/** Refusals that clear up by themselves: the person only waits and tries again. */
+const TRIAL_TRANSIENT = new Set(['shared_no_capacity', 'shared_pool_unavailable', 'shared_allocation_unavailable']);
+
+export function trialSentence(error: unknown): string {
+  if (!(error instanceof ChertError)) return TRIAL_SAY.failed;
+  const known = error.code ? TRIAL_REFUSALS.get(error.code) : undefined;
+  if (known) return known;
+  switch (error.kind) {
+    case 'unauthorized': return TRIAL_SAY.signIn;
+    case 'rate_limited': return 'Chert is getting too many requests right now. Wait a minute, then try again.';
+    case 'network': case 'server': return SAY.chertUnreachable;
+    default: return TRIAL_SAY.failed;
+  }
+}
+
+function trialStatus(error: unknown): 409 | 422 | 503 {
+  if (!(error instanceof ChertError)) return 503;
+  if (error.code && TRIAL_TRANSIENT.has(error.code)) return 503;
+  if (error.code && TRIAL_REFUSALS.has(error.code)) return 409;
+  return error.kind === 'network' || error.kind === 'server' || error.kind === 'rate_limited' ? 503 : 422;
+}
 
 export function nomiErrorSentence(error: unknown): string {
   if (!(error instanceof NomiError)) return 'Nomi could not be reached. Try again in a moment.';
@@ -87,7 +142,8 @@ export function chertKeySentence(error: unknown): string {
   return SAY.chertUnreachable;
 }
 
-export type SetupStep = 'start' | 'signin' | 'chert_key' | 'nomi_key' | 'choose' | 'phone' | 'pair' | 'status' | 'disconnected';
+export type SetupStep =
+  | 'start' | 'signin' | 'trial_line' | 'trial_verify' | 'chert_key' | 'nomi_key' | 'choose' | 'phone' | 'pair' | 'status' | 'disconnected';
 /** Calls on this binding: on, held by another session of the line, not available right now, or not offered here. */
 export type CallsState = 'on' | 'held_elsewhere' | 'unavailable' | 'off';
 
@@ -107,6 +163,8 @@ export interface SetupView {
   notice: string | null;
   voice: boolean;
   signIn: { userCode: string; url: string; expiresAt: Date; intervalMs: number } | null;
+  /** A trial line request waiting for the phone verification on Chert's own page. */
+  trial: { verificationUrl: string; expiresAt: Date | null } | null;
   lineNumber: string | null;
   ownerLast4: string | null;
   nomi: { id: string; name: string } | null;
@@ -162,6 +220,13 @@ export interface SetupDeps {
 /** A device login waiting for approval, sealed into the setup session. */
 interface PendingLogin { d: string; u: string; v: string; e: number; i: number }
 
+/**
+ * A trial line request, sealed into the setup session so a reload resumes it. `n` counts requests (an ended one is
+ * followed by a new one), `k` is the idempotency key of the current request, and `i`, `s`, `u` and `e` are Chert's
+ * onboarding id, its last status, its verification page and when it ends, once Chert answered.
+ */
+interface PendingTrial { n: number; k: string; i: string | null; s: Onboarding['status'] | null; u: string | null; e: number | null }
+
 class KeyedLock {
   private readonly tails = new Map<string, Promise<void>>();
 
@@ -203,6 +268,7 @@ export class SetupService {
   private readonly locks = new KeyedLock();
   private readonly notices = new Bounded<string>(CACHE_LIMIT);
   private readonly lastPoll = new Bounded<number>(CACHE_LIMIT);
+  private readonly lastTrialPoll = new Bounded<number>(CACHE_LIMIT);
   private readonly nomiCache = new Bounded<{ at: number; nomis: Nomi[] }>(CACHE_LIMIT);
   private readonly avatarCache = new Bounded<{ at: number; avatar: { contentType: string; bytes: Buffer } | undefined }>(CACHE_LIMIT);
   private readonly allowanceCache = new Bounded<{ at: number; allowance: Allowance | undefined }>(CACHE_LIMIT);
@@ -253,6 +319,7 @@ export class SetupService {
   private forget(sessionId: string): void {
     this.notices.delete(sessionId);
     this.lastPoll.delete(sessionId);
+    this.lastTrialPoll.delete(sessionId);
   }
 
   // Step 1: sign in with Chert.
@@ -289,7 +356,8 @@ export class SetupService {
 
   /**
    * Asks Chert once whether the sign-in was approved, at most once per Chert's interval. On approval the credential is
-   * checked (owner or admin, a Shared or trial line) and stored sealed, or thrown away with a sentence for the person.
+   * checked (owner or admin) and stored sealed, or thrown away with a sentence for the person. A project without a line
+   * it can use goes on to the trial line step.
    */
   async pollSignIn(current: SetupSession): Promise<SignInPoll> {
     return this.locks.run(`session:${current.id}`, async () => {
@@ -371,28 +439,24 @@ export class SetupService {
       return { status: 'approved', session: target };
     }
 
-    // A new setup needs a Shared or trial plan and a line it can use.
+    // A new setup needs a Shared or trial line it can use. Without a Shared allocation, or without a usable line, the
+    // next step asks Chert for a free trial line instead.
     let allowance: Allowance | undefined;
     try {
       allowance = await control.allowance(login, projectId);
     } catch {
       allowance = undefined;
     }
-    if (allowance && allowance.shared === false) {
-      log.warn('setup_signin_refused', { session_id: session.id, project_id: projectId, reason: 'plan' });
-      return this.refuse(session, SAY.noPlan);
-    }
-    let lines: Line[];
-    try {
-      lines = await control.lines(login, projectId);
-    } catch (error) {
-      log.warn('setup_lines_failed', { session_id: session.id, kind: error instanceof ChertError ? error.kind : 'error' });
-      return this.refuse(session, SAY.chertUnreachable);
-    }
-    const line = lines.find(l => USABLE_LINE.has(l.status));
-    if (!line) {
-      log.warn('setup_signin_refused', { session_id: session.id, project_id: projectId, reason: lines.length ? 'line_offline' : 'no_line' });
-      return this.refuse(session, lines.length ? SAY.lineOffline : SAY.noLine);
+    let line: Line | undefined;
+    if (allowance?.shared !== false) {
+      let lines: Line[];
+      try {
+        lines = await control.lines(login, projectId);
+      } catch (error) {
+        log.warn('setup_lines_failed', { session_id: session.id, kind: error instanceof ChertError ? error.kind : 'error' });
+        return this.refuse(session, SAY.chertUnreachable);
+      }
+      line = lines.find(l => USABLE_LINE.has(l.status));
     }
 
     let target = session;
@@ -407,12 +471,17 @@ export class SetupService {
     for (const other of await store.listBindings(['setup'])) {
       if (other.id !== bindingId && other.chertProjectId === projectId) await this.abandon(other.id);
     }
+    // A trial line request still waiting on this session finishes first: the line serves the phone only once verified.
+    if (line && target.id === session.id && this.trialWaiting(session)) line = undefined;
     await this.deps.secrets.set(bindingId, 'chert_login', login);
     await store.updateBinding(bindingId, {
-      chertProjectId: projectId, chertLineId: line.id, lineNumber: line.phone_number ?? line.display_name ?? null, chertLoginExpiresAt: loginExpiresAt,
+      chertProjectId: projectId, chertLineId: line?.id ?? null, lineNumber: line ? line.phone_number ?? line.display_name ?? null : null,
+      chertLoginExpiresAt: loginExpiresAt,
     });
     this.allowanceCache.set(bindingId, { at: this.now(), allowance });
-    log.info('setup_signin_approved', { session_id: target.id, binding_id: bindingId, project_id: projectId, line_id: line.id, existing: false });
+    log.info('setup_signin_approved', {
+      session_id: target.id, binding_id: bindingId, project_id: projectId, line_id: line?.id ?? null, existing: false, trial: !line,
+    });
     return { status: 'approved', session: target };
   }
 
@@ -467,6 +536,162 @@ export class SetupService {
     return stale.length;
   }
 
+  // Step 1b: a free trial line for a project without a line it can use.
+
+  /**
+   * Asks Chert for a Shared trial line and starts the phone verification for it. The idempotency key is kept on the
+   * session before the request leaves, so every retry (a second click, a lost answer, a refusal) reaches the same Chert
+   * session. Only a request that ended (expired or cancelled) is followed by a new key.
+   */
+  async startTrial(current: SetupSession): Promise<void> {
+    await this.locks.run(`binding:${current.bindingId}`, async () => {
+      const { control, log } = this.deps;
+      const session = await this.deps.store.getSetupSession(current.id);
+      if (!session) throw new SetupError('session_ended', SAY.sessionEnded, 401);
+      const binding = await this.bindingFor(session, ['setup']);
+      const login = await this.secret(binding.id, 'chert_login');
+      if (!binding.chertProjectId || binding.chertLineId || !login) throw new SetupError('wrong_step', SAY.wrongStep, 409);
+      let trial = this.openTrial(session);
+      if (!trial || this.trialEnded(trial)) {
+        const n = (trial?.n ?? 0) + 1;
+        trial = { n, k: this.trialKey(session, n), i: null, s: null, u: null, e: null };
+        await this.saveTrial(session, trial);
+      }
+      this.notices.delete(session.id);
+      let onboarding: Onboarding;
+      try {
+        onboarding = await control.startOnboarding(login, binding.chertProjectId, trial.k);
+      } catch (error) {
+        log.warn('setup_trial_refused', {
+          session_id: session.id, binding_id: binding.id, kind: error instanceof ChertError ? error.kind : 'error',
+          code: error instanceof ChertError ? error.code ?? null : null,
+        });
+        throw new SetupError('trial_refused', trialSentence(error), trialStatus(error));
+      }
+      log.info('setup_trial_started', { session_id: session.id, binding_id: binding.id, onboarding_id: onboarding.id, status: onboarding.status });
+      if ((await this.applyTrial(session, binding, login, trial, onboarding)) === 'ended') {
+        throw new SetupError('trial_ended', SAY.trialEnded, 409);
+      }
+    });
+  }
+
+  /**
+   * Asks Chert whether the phone of the waiting trial line request was verified, at most every `TRIAL_POLL_MS`. Once it
+   * was, the project's line is stored and setup moves on to the Chert API key. A request that ended goes back to the
+   * trial line offer, with a sentence.
+   */
+  async pollTrial(current: SetupSession): Promise<void> {
+    if (!current.onboardingSealed) return;
+    await this.locks.run(`binding:${current.bindingId}`, async () => {
+      const { control, log, store } = this.deps;
+      const session = await store.getSetupSession(current.id);
+      const trial = session ? this.openTrial(session) : undefined;
+      if (!session || !trial?.i || trial.s === 'expired' || trial.s === 'cancelled') return;
+      const binding = await store.getBinding(session.bindingId);
+      if (!binding || binding.state !== 'setup' || !binding.chertProjectId || binding.chertLineId) return;
+      const now = this.now();
+      const last = this.lastTrialPoll.get(session.id);
+      if (last !== undefined && now - last < TRIAL_POLL_MS) return;
+      this.lastTrialPoll.set(session.id, now);
+      const login = await this.secret(binding.id, 'chert_login');
+      if (!login) return;
+      let onboarding: Onboarding;
+      try {
+        onboarding = await control.getOnboarding(login, binding.chertProjectId, trial.i);
+      } catch (error) {
+        log.warn('setup_trial_poll_failed', {
+          session_id: session.id, binding_id: binding.id, kind: error instanceof ChertError ? error.kind : 'error',
+          code: error instanceof ChertError ? error.code ?? null : null,
+        });
+        // Chert no longer serves this request to this sign-in (gone, ended, or another account): offer a new one.
+        if (error instanceof ChertError && (error.kind === 'not_found' || error.kind === 'forbidden' || error.status === 410)) {
+          await this.endTrial(session, binding, trial, 'expired');
+        }
+        return;
+      }
+      if (onboarding.id !== trial.i) return;
+      await this.applyTrial(session, binding, login, trial, onboarding);
+    });
+  }
+
+  /** Records what Chert said about a trial line request. Once the phone is verified, the project's line is stored. */
+  private async applyTrial(session: SetupSession, binding: Binding, login: string, trial: PendingTrial, onboarding: Onboarding): Promise<'waiting' | 'ended' | 'line'> {
+    const { control, store, log } = this.deps;
+    const ends = Date.parse(onboarding.expiresAt);
+    const next: PendingTrial = { ...trial, i: onboarding.id, s: onboarding.status, u: onboarding.verificationUrl, e: Number.isNaN(ends) ? null : ends };
+    if (onboarding.status === 'expired' || onboarding.status === 'cancelled') {
+      await this.endTrial(session, binding, next, onboarding.status);
+      return 'ended';
+    }
+    if (!TRIAL_VERIFIED.has(onboarding.status)) {
+      await this.saveTrial(session, next);
+      return 'waiting';
+    }
+    let lines: Line[] = [];
+    try {
+      lines = await control.lines(login, binding.chertProjectId!);
+    } catch (error) {
+      log.warn('setup_lines_failed', { session_id: session.id, kind: error instanceof ChertError ? error.kind : 'error' });
+    }
+    const usable = lines.filter(l => USABLE_LINE.has(l.status));
+    const line = onboarding.lineId ? usable.find(l => l.id === onboarding.lineId) : usable[0];
+    if (!line) {
+      await this.saveTrial(session, next);
+      this.notices.set(session.id, SAY.trialLineOffline);
+      log.warn('setup_trial_line_unusable', { session_id: session.id, binding_id: binding.id, line_id: onboarding.lineId });
+      return 'waiting';
+    }
+    await store.updateBinding(binding.id, { chertLineId: line.id, lineNumber: line.phone_number ?? onboarding.receivingNumber ?? line.display_name ?? null });
+    await store.updateSetupSession(session.id, { onboardingSealed: null });
+    this.notices.delete(session.id);
+    this.lastTrialPoll.delete(session.id);
+    // The allowance read at sign-in predates the trial.
+    this.allowanceCache.delete(binding.id);
+    log.info('setup_trial_line_ready', { session_id: session.id, binding_id: binding.id, line_id: line.id, onboarding_id: onboarding.id });
+    return 'line';
+  }
+
+  private async endTrial(session: SetupSession, binding: Binding, trial: PendingTrial, status: 'expired' | 'cancelled'): Promise<void> {
+    await this.saveTrial(session, { ...trial, s: status });
+    this.notices.set(session.id, SAY.trialEnded);
+    this.deps.log.info('setup_trial_ended', { session_id: session.id, binding_id: binding.id, onboarding_id: trial.i, status });
+  }
+
+  /** The idempotency key of a session's `n`th trial line request: the same for every retry of that request. */
+  private trialKey(session: SetupSession, n: number): string {
+    return `nomi-trial-${this.deps.sealer.digest(`${session.id}:${n}`, 'trial-line')}`;
+  }
+
+  private trialAad(session: SetupSession): string {
+    return fieldAad(session.bindingId, `trial_line:${session.id}`);
+  }
+
+  private async saveTrial(session: SetupSession, trial: PendingTrial): Promise<void> {
+    await this.deps.store.updateSetupSession(session.id, { onboardingSealed: this.deps.sealer.seal(JSON.stringify(trial), this.trialAad(session)) });
+  }
+
+  private openTrial(session: SetupSession): PendingTrial | undefined {
+    if (!session.onboardingSealed) return undefined;
+    try {
+      const value = JSON.parse(this.deps.sealer.open(session.onboardingSealed, this.trialAad(session))) as PendingTrial;
+      return typeof value.n === 'number' && typeof value.k === 'string' ? value : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Expired or cancelled on Chert, or past its end while still waiting for the phone. */
+  private trialEnded(trial: PendingTrial): boolean {
+    if (trial.s === 'expired' || trial.s === 'cancelled') return true;
+    return trial.s === 'awaiting_verification' && trial.e !== null && trial.e <= this.now();
+  }
+
+  /** True while a trial line request of this session waits on Chert. */
+  private trialWaiting(session: SetupSession): boolean {
+    const trial = this.openTrial(session);
+    return Boolean(trial?.i) && !this.trialEnded(trial!);
+  }
+
   // Steps 2 to 5.
 
   /** Step 2, or a fix later: the project API key that reads and sends texts. */
@@ -475,7 +700,7 @@ export class SetupService {
     if (!CHERT_API_KEY.test(key)) throw new SetupError('chert_key_format', SAY.chertKeyFormat);
     await this.locks.run(`binding:${session.bindingId}`, async () => {
       const binding = await this.bindingFor(session, ['setup', 'ready', 'needs_attention']);
-      if (!binding.chertProjectId || (binding.state === 'setup' && !(await this.has(binding.id, 'chert_login')))) {
+      if (!binding.chertProjectId || (binding.state === 'setup' && (!binding.chertLineId || !(await this.has(binding.id, 'chert_login'))))) {
         throw new SetupError('wrong_step', SAY.wrongStep, 409);
       }
       try {
@@ -807,7 +1032,7 @@ export class SetupService {
   /** Everything a page shows for this session, or the start page without one. */
   async view(session: SetupSession | undefined, options: { limits?: boolean } = {}): Promise<SetupView> {
     const view: SetupView = {
-      step: 'start', notice: null, voice: this.voice, signIn: null, lineNumber: null, ownerLast4: null, nomi: null,
+      step: 'start', notice: null, voice: this.voice, signIn: null, trial: null, lineNumber: null, ownerLast4: null, nomi: null,
       pairing: { active: false, expiresAt: null }, state: null, reason: null, calls: this.voice ? 'unavailable' : 'off', loginExpiresAt: null, limits: null,
     };
     if (!session) return view;
@@ -836,6 +1061,14 @@ export class SetupService {
       view.step = 'status';
     } else if (!binding.chertProjectId || !(await this.has(binding.id, 'chert_login'))) {
       view.step = 'start';
+    } else if (!binding.chertLineId) {
+      const trial = this.openTrial(session);
+      if (trial?.i && trial.u && !this.trialEnded(trial)) {
+        view.step = 'trial_verify';
+        view.trial = { verificationUrl: trial.u, expiresAt: trial.e === null ? null : new Date(trial.e) };
+      } else {
+        view.step = 'trial_line';
+      }
     } else if (!(await this.has(binding.id, 'chert_api_key'))) {
       view.step = 'chert_key';
     } else if (!(await this.has(binding.id, 'nomi_api_key'))) {

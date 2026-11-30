@@ -29,6 +29,8 @@ export const LINE_NUMBER = '+16505550123';
 export const CHERT_ORIGIN = 'https://app.trychert.com';
 export const NOMI_ORIGIN = 'https://api.nomi.ai';
 export const START = new Date('2026-11-30T12:00:00Z');
+/** When a fake trial line request (Chert onboarding session) ends: an hour after START. */
+export const ONBOARDING_EXPIRES = '2026-11-30T13:00:00.000Z';
 /** What no response body or log line may contain. */
 export const CREDENTIAL_PATTERN = /ftu_|ftc_|ftk_|eyJ|sk-/;
 
@@ -37,6 +39,9 @@ const ok = (data: unknown, status = 200) => json(status, { data, request_id: 're
 const refusal = (status: number, code: string) => json(status, { error: { code, message: code } });
 
 export interface Recorded { method: string; path: string; auth: string | null; project: string | null; idempotency: string | null; body: any }
+
+export type OnboardingStatus = 'awaiting_verification' | 'ready' | 'demo_running' | 'complete' | 'cancelled' | 'expired';
+export interface FakeOnboarding { id: string; key: string; status: OnboardingStatus }
 
 /** Chert's control plane, enough of it for setup. */
 export class FakeChert {
@@ -51,6 +56,15 @@ export class FakeChert {
   calls: Recorded[] = [];
   enrolled: string[] = [];
   onCall: (call: Recorded) => void = () => {};
+  /** True drops the answer after Chert acted on the request, as a lost connection would. */
+  dropAnswer: (call: Recorded) => boolean = () => false;
+  /** Trial line requests by id. A start with a known idempotency key returns the same request. */
+  onboardings = new Map<string, FakeOnboarding>();
+  onboardingRefusal: { status: number; code: string } | null = null;
+  /** Where the verification page lives; Chert's own origin unless a test moves it. */
+  verificationOrigin: string | undefined;
+  /** The line a trial gives the project, listed from the start of the request. */
+  trialLine: any = { id: LINE, display_name: LINE_NUMBER, phone_number: LINE_NUMBER, status: 'available', assignment_generation: 7 };
 
   constructor(readonly origin = CHERT_ORIGIN) {}
 
@@ -63,7 +77,9 @@ export class FakeChert {
     };
     this.calls.push(call);
     this.onCall(call);
-    return this.route(call);
+    const response = this.route(call);
+    if (this.dropAnswer(call)) throw new TypeError('fetch failed');
+    return response;
   }) as typeof fetch;
 
   private route(call: Recorded): Response {
@@ -91,6 +107,21 @@ export class FakeChert {
     if (key === 'GET /api/v1/lines') return ok({ items: this.lines });
     if (key === 'GET /api/v1/allowance') return this.allowance ? ok(this.allowance) : refusal(404, 'not_found');
     if (key === 'GET /api/v1/connectors') return ok(this.connectors);
+    if (key === 'POST /api/v1/onboarding') {
+      if (this.onboardingRefusal) return refusal(this.onboardingRefusal.status, this.onboardingRefusal.code);
+      let session = [...this.onboardings.values()].find(o => o.key === call.idempotency);
+      if (!session) {
+        session = { id: randomUUID(), key: call.idempotency ?? '', status: 'awaiting_verification' };
+        this.onboardings.set(session.id, session);
+        if (!this.lines.some(l => l.id === this.trialLine.id)) this.lines.push({ ...this.trialLine });
+      }
+      return ok(this.onboardingView(session), 201);
+    }
+    const onboarding = /^\/api\/v1\/onboarding\/([^/]+)$/.exec(call.path);
+    if (call.method === 'GET' && onboarding) {
+      const session = this.onboardings.get(decodeURIComponent(onboarding[1]!));
+      return session ? ok(this.onboardingView(session)) : refusal(404, 'onboarding_not_found');
+    }
     if (key === 'POST /api/v1/connectors') {
       const action = call.body?.action;
       if (action === 'enroll') {
@@ -102,6 +133,20 @@ export class FakeChert {
       if (action === 'revoke' || action === 'drain') return ok({ state: action === 'revoke' ? 'revoked' : 'draining' });
     }
     return refusal(404, 'not_found');
+  }
+
+  /** Moves every trial line request to a status, as the person verifying (or not) would. */
+  setOnboardings(status: OnboardingStatus): void {
+    for (const session of this.onboardings.values()) session.status = status;
+  }
+
+  verificationUrl(id: string): string {
+    return `${this.verificationOrigin ?? this.origin}/cli/onboarding?session=${id}&project=${PROJECT}`;
+  }
+
+  private onboardingView(session: FakeOnboarding) {
+    return { id: session.id, status: session.status, expires_at: ONBOARDING_EXPIRES, verification_url: this.verificationUrl(session.id),
+      line: { id: this.trialLine.id, receiving_number: this.trialLine.phone_number } };
   }
 
   scope(bindingId: string) {
@@ -187,6 +232,12 @@ export async function signedIn(h: Harness): Promise<SetupSession> {
   const result = await h.setup.pollSignIn(started);
   if (result.status !== 'approved') throw new Error(`sign-in ${result.status}`);
   return result.session;
+}
+
+/** Signed in to a project without a line: the next step is the trial line. */
+export async function atTrial(h: Harness): Promise<SetupSession> {
+  h.chert.lines = [];
+  return signedIn(h);
 }
 
 /** Through the Nomi choice: the next step is the phone. */

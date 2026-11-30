@@ -132,7 +132,10 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
     }));
   });
 
-  /** The page polls this while it waits: for Chert's approval of the sign-in, or for the pairing text. */
+  /**
+   * The page polls this while it waits: for Chert's approval of the sign-in, for the phone verification of a trial line,
+   * or for the pairing text.
+   */
   app.get('/setup/status.json', async c => {
     let session = await sessionFrom(c);
     if (!session) return c.json({ step: 'start' });
@@ -140,6 +143,11 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
       const result = await setup.pollSignIn(session);
       const id = result.status === 'approved' ? result.session.id : session.id;
       session = await setup.openSession(id);
+      if (!session) return c.json({ step: 'start' });
+    } else if (session.onboardingSealed) {
+      await setup.pollTrial(session);
+      // The poll may have ended the request or stored the line: answer from the session as it is now.
+      session = await setup.openSession(session.id);
       if (!session) return c.json({ step: 'start' });
     }
     writeCookie(c, session);
@@ -181,6 +189,7 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
     minutes: Math.max(1, Math.round((code.expiresAt.getTime() - now().getTime()) / 60_000)),
   });
 
+  step('/setup/trial-line', async session => { await setup.startTrial(session); });
   step('/setup/chert-key', async (session, form) => { await setup.setChertApiKey(session, form.key ?? ''); });
   step('/setup/nomi-key', async (session, form) => { await setup.setNomiKey(session, form.key ?? ''); });
   step('/setup/nomi', async (session, form) => { await setup.chooseNomi(session, form.nomiId ?? ''); });

@@ -9,7 +9,7 @@ const DROPPED_FIELD = /token|secret|password|authorization|cookie|api_?key|crede
 /** Chert credentials, JSON Web Tokens, provider keys, and any UUID (a Nomi API key is a UUID). */
 const CREDENTIAL_VALUE = /(ft[a-z]_[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{8,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
 /** Identifiers that are UUIDs and safe to log. */
-const ALLOWED_FIELDS = new Set(['binding_id', 'call_id', 'project_id', 'line_id', 'message_id', 'connector_binding_id', 'request_id', 'nomi_id', 'session_id']);
+const ALLOWED_FIELDS = new Set(['binding_id', 'call_id', 'project_id', 'line_id', 'message_id', 'connector_binding_id', 'request_id', 'nomi_id', 'session_id', 'onboarding_id']);
 
 export function redact(fields: Fields): Fields {
   const out: Fields = {};

@@ -37,7 +37,10 @@ export function dialable(lineNumber: string | null): string | undefined {
   return /^[^\s@<>"'&]+@[^\s@<>"'&]+\.[A-Za-z]{2,}$/.test(lineNumber) ? lineNumber : undefined;
 }
 
-const STEP_NUMBER: Partial<Record<SetupView['step'], number>> = { signin: 1, chert_key: 2, nomi_key: 3, choose: 4, phone: 5, pair: 5 };
+/** Getting a trial line is part of the Chert step: only a project without a usable line sees it. */
+const STEP_NUMBER: Partial<Record<SetupView['step'], number>> = {
+  signin: 1, trial_line: 1, trial_verify: 1, chert_key: 2, nomi_key: 3, choose: 4, phone: 5, pair: 5,
+};
 
 const STYLE = `
 :root{color-scheme:light dark;--bg:#f5f4f1;--card:#fff;--text:#1c1c1e;--muted:#5d6166;--line:#e2e0db;--accent:#2a5b8e;--on-accent:#fff;
@@ -266,7 +269,7 @@ function start(view: SetupView): string {
 <li>Pair your phone</li>
 </ol>
 ${signInForm('Sign in with Chert')}
-<p class="small">You can create a Chert account while you sign in. Already set up? Sign in to see your Nomi’s status.</p>`;
+<p class="small">You can create a Chert account while you sign in. No Chert line yet? You get a free trial line during setup. Already set up? Sign in to see your Nomi’s status.</p>`;
 }
 
 function signIn(view: SetupView, now: Date): string {
@@ -278,6 +281,34 @@ function signIn(view: SetupView, now: Date): string {
 <p class="small">Chert asks you to sign in or create an account, and to verify your phone. Approve as an owner or admin of the project.</p>
 <p class="status" aria-live="polite">Waiting for approval. The code works for ${plural(minutesUntil(s.expiresAt, now), 'more minute', 'more minutes')}. This page moves on by itself.</p>
 ${signInForm('Get a new code', false)}`;
+}
+
+/** What a trial line is, before the person asks for one. No numbers here: the plan's own minutes show on later steps. */
+function trialFacts(view: SetupView): string {
+  const items = [
+    'A free trial line is for trying your Nomi on Chert.',
+    'On a trial, the line replies to your phone only within 24 hours of the last text from that phone.',
+    ...(view.voice ? ['Call minutes on a trial are limited.'] : []),
+    'Chert asks you to verify your phone by text before the line is yours.',
+  ];
+  return `<section class="box" aria-labelledby="trial-h"><h2 id="trial-h">About the trial line</h2><ul>${items.map(i => `<li>${esc(i)}</li>`).join('')}</ul></section>`;
+}
+
+function trialLine(view: SetupView): string {
+  return `${stepLabel(view)}<h1>Get a free trial line</h1>
+<p>This Chert project has no line your Nomi can use yet. Get a free trial line for it here.</p>
+${trialFacts(view)}
+${form('/setup/trial-line', '<button type="submit" class="primary">Get a trial line</button>')}
+<p class="small">To use another Chert project, sign in again and choose it.</p>
+${signInForm('Sign in again', false)}`;
+}
+
+function trialVerify(view: SetupView): string {
+  const t = view.trial!;
+  return `${stepLabel(view)}<h1>Verify your phone on Chert</h1>
+<p>Open Chert and verify your phone there by text. Your trial line is then ready for your Nomi.</p>
+<a class="button primary" href="${esc(t.verificationUrl)}" target="_blank" rel="noopener noreferrer">Verify your phone on Chert</a>
+<p class="status" aria-live="polite">Waiting for your phone to be verified. This page moves on by itself.</p>`;
 }
 
 function chertKey(view: SetupView, chertOrigin: string): string {
@@ -431,6 +462,8 @@ function body(input: PageInput): string {
   const { view } = input;
   switch (view.step) {
     case 'signin': return signIn(view, input.now);
+    case 'trial_line': return trialLine(view);
+    case 'trial_verify': return view.trial ? trialVerify(view) : trialLine(view);
     case 'chert_key': return chertKey(view, input.chertOrigin);
     case 'nomi_key': return nomiKey(view);
     case 'choose': return choose(view, input.nomis, input.nomisError);
@@ -444,6 +477,7 @@ function body(input: PageInput): string {
 
 function pollMs(view: SetupView): number {
   if (view.step === 'signin' && view.signIn) return Math.max(2000, view.signIn.intervalMs);
+  if (view.step === 'trial_verify') return 3000;
   if (view.step === 'pair' && view.pairing.active) return 3000;
   return 0;
 }
