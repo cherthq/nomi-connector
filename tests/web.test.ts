@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { SAY, TRIAL_POLL_MS, TRIAL_SAY, type SetupView } from '../src/core/setup.js';
 import type { AttentionReason } from '../src/store/types.js';
 import { ASSET_CACHE, LOGO } from '../src/web/assets.js';
+import { START_LIMITED } from '../src/web/app.js';
+import { StartLimiter } from '../src/web/limit.js';
 import { renderNotFound, renderPage } from '../src/web/pages.js';
 import {
   CHERT_ORIGIN, CREDENTIAL_PATTERN, harness, type Harness, LINE_NUMBER, NOMI_A, NOMI_KEY, OWNER_PHONE, PROJECT, ready, TOKENS,
@@ -442,6 +444,57 @@ describe('web security', () => {
     const unknown = await h.app.request('/assets/other.png');
     expect(unknown.status).toBe(404);
     expect(unknown.headers.get('cache-control')).toBe('no-store');
+  });
+});
+
+describe('sign-in start limits', () => {
+  const start = (h: Harness, forwarded?: string, socket = '192.0.2.10') => h.app.request('/setup/start', {
+    method: 'POST', headers: { origin: h.config.publicOrigin, ...(forwarded ? { 'x-forwarded-for': forwarded } : {}) },
+  }, { incoming: { socket: { remoteAddress: socket } } });
+
+  it('allows a small burst of starts from one address, then one every twelve seconds, with a calm refusal', async () => {
+    const h = harness();
+    for (let i = 0; i < 5; i += 1) expect((await start(h, '203.0.113.7')).status).toBe(200);
+    // The first forwarded address is the client; the proxies after it are not.
+    const refused = await start(h, '203.0.113.7, 10.0.0.1');
+    expect(refused.status).toBe(429);
+    expect(await refused.json()).toEqual({ ok: false, error: START_LIMITED });
+    expect(refused.headers.get('retry-after')).toBe('12');
+    expect(h.chert.find('POST', '/api/v1/cli/logins')).toHaveLength(5);
+    expect(await h.store.listBindings(['setup'])).toHaveLength(5);
+    // Another client still starts.
+    expect((await start(h, '198.51.100.9')).status).toBe(200);
+    h.advance(12_000);
+    expect((await start(h, '203.0.113.7')).status).toBe(200);
+    expect((await start(h, '203.0.113.7')).status).toBe(429);
+    expect(h.logs.join('\n')).not.toMatch(/203\.0\.113|198\.51\.100/);
+  });
+
+  it('keys on the socket address without a forwarded header, and caps all clients together', async () => {
+    const h = harness();
+    for (let i = 0; i < 5; i += 1) expect((await start(h, undefined, '192.0.2.10')).status).toBe(200);
+    expect((await start(h, undefined, '192.0.2.10')).status).toBe(429);
+    for (let i = 0; i < 55; i += 1) expect((await start(h, `198.51.100.${i}`)).status).toBe(200);
+    expect((await start(h, '198.51.100.200')).status).toBe(429);
+    expect(h.chert.find('POST', '/api/v1/cli/logins')).toHaveLength(60);
+  });
+
+  it('refuses a foreign origin before it counts', async () => {
+    const h = harness();
+    for (let i = 0; i < 10; i += 1) {
+      const res = await h.app.request('/setup/start', { method: 'POST', headers: { origin: 'https://evil.example.test', 'x-forwarded-for': '203.0.113.7' } });
+      expect(res.status).toBe(403);
+    }
+    expect((await start(h, '203.0.113.7')).status).toBe(200);
+  });
+
+  it('keeps a bounded number of client buckets', () => {
+    let t = 0;
+    const limiter = new StartLimiter({ maxClients: 3 }, () => t);
+    for (const client of ['a', 'b', 'c', 'd', 'e']) expect(limiter.take(client)).toBe(true);
+    expect(limiter.size).toBe(3);
+    t += 60_000;
+    expect(limiter.take('a')).toBe(true);
   });
 });
 

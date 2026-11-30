@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { getConnInfo } from '@hono/node-server/conninfo';
 import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { getCookie, setCookie } from 'hono/cookie';
@@ -9,6 +10,7 @@ import { compactSummary, type Ops } from '../ops.js';
 import type { Sealer } from '../seal.js';
 import type { SetupSession } from '../store/types.js';
 import { ASSET_CACHE, ASSETS } from './assets.js';
+import { StartLimiter, type StartLimits } from './limit.js';
 import { renderNotFound, renderServerError, renderPage } from './pages.js';
 
 /**
@@ -28,6 +30,8 @@ export interface WebDeps {
   clock?: () => Date;
   /** Readiness and the operator's activity counts. Without it `/readyz` answers 503 and the operator view has bindings only. */
   ops?: Ops;
+  /** Limits on starting a sign-in; the defaults suit one process. */
+  startLimits?: Partial<StartLimits>;
 }
 
 export type AppEnv = { Variables: { nonce: string } };
@@ -35,6 +39,21 @@ export type AppEnv = { Variables: { nonce: string } };
 export const MAX_POST_BYTES = 8 * 1024;
 const FOREIGN = 'This request did not come from this page. Reload the page and try again.';
 const BROKEN = 'Something went wrong. Try again in a moment.';
+export const START_LIMITED = 'Too many sign-ins were started from here. Wait a minute, then try again.';
+
+/**
+ * The client a sign-in start is counted for: the first address of `x-forwarded-for`, which the platform's proxy sets,
+ * else the socket's own address.
+ */
+function clientAddress(c: Context<AppEnv>): string {
+  const forwarded = c.req.header('x-forwarded-for')?.split(',')[0]?.trim();
+  if (forwarded) return forwarded.slice(0, 64);
+  try {
+    return getConnInfo(c).remote.address ?? 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
 
 export function createApp(deps: WebDeps): Hono<AppEnv> {
   const { setup, sealer, config, log, ops } = deps;
@@ -43,6 +62,7 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
   const cookieName = secure ? '__Host-nomi_setup' : 'nomi_setup';
   const signingKey = sealer.signingKey();
   const now = () => deps.clock?.() ?? new Date();
+  const starts = new StartLimiter(deps.startLimits, () => now().getTime());
 
   const sign = (id: string) => createHmac('sha256', signingKey).update(`nomi-setup-session\u0000${id}`).digest('base64url');
   const idFromCookie = (value: string | undefined): string | undefined => {
@@ -174,9 +194,17 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
     return c.json({ step: view.step, state: view.state, reason: view.reason, calls: view.calls });
   });
 
-  /** Starts (or restarts) Chert's browser sign-in. The only POST that may arrive without a session. */
+  /**
+   * Starts (or restarts) Chert's browser sign-in. The only POST that may arrive without a session, so it is limited per
+   * client and for everyone together before it makes a binding or asks Chert for anything.
+   */
   app.post('/setup/start', async c => {
     if (!sameOrigin(c)) return c.json({ ok: false, error: FOREIGN }, 403);
+    if (!starts.take(clientAddress(c))) {
+      log.warn('setup_start_limited');
+      c.header('Retry-After', String(starts.retryAfterSeconds));
+      return c.json({ ok: false, error: START_LIMITED }, 429);
+    }
     const current = await sessionFrom(c);
     if (current && !setup.checkCsrf(current, c.req.header('x-csrf-token'))) return c.json({ ok: false, error: FOREIGN }, 403);
     try {
