@@ -43,7 +43,7 @@ export interface Service {
 
 /** Builds and starts the whole connector: store, setup, message loops, line holders and the web pages. */
 export async function startService(config: Config, log: Logger, overrides: ServiceOverrides = {}): Promise<Service> {
-  const sealer = new Sealer(config.sealKeys);
+  const sealer = new Sealer(config.sealKeys, config.sessionKey);
 
   let store: Store;
   if (overrides.store) store = overrides.store;
@@ -98,11 +98,12 @@ export async function startService(config: Config, log: Logger, overrides: Servi
   };
 
   supervisor = new Supervisor({
-    store, log, pollIntervalMs: config.pollIntervalMs,
+    store, log, companions, pollIntervalMs: config.pollIntervalMs,
     messageLoop: binding => new MessageLoop({
       store, secrets, control, companions, log, publicOrigin: config.publicOrigin, bindingChanged,
       nomiFor: b => nomiFor(b),
       tryPair: (id, message) => setup.tryPair(id, message),
+      tryConfirm: (id, message) => setup.tryConfirm(id, message),
     }, binding),
     lineHolder: binding => {
       if (!voice || !rooms) return undefined;

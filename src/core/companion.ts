@@ -51,6 +51,11 @@ export class Companion {
     this.idleListeners.add(listener);
     return () => this.idleListeners.delete(listener);
   }
+
+  /** Nothing holds or waits on it: no call, no task, no listener. */
+  get idle(): boolean {
+    return this.pending === 0 && this.callId === null && this.idleListeners.size === 0;
+  }
 }
 
 export class Companions {
@@ -63,5 +68,17 @@ export class Companions {
       this.byBinding.set(bindingId, companion);
     }
     return companion;
+  }
+
+  /**
+   * Forgets the companion of a binding nobody serves any more. Only an idle one goes: a call or a task still running
+   * keeps it, so a binding that comes back never gets a second queue next to a live one. True when nothing is kept.
+   */
+  release(bindingId: string): boolean {
+    const companion = this.byBinding.get(bindingId);
+    if (!companion) return true;
+    if (!companion.idle) return false;
+    this.byBinding.delete(bindingId);
+    return true;
   }
 }

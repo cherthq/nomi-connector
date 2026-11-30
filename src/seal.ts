@@ -7,11 +7,19 @@ import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes } f
  */
 export class Sealer {
   private readonly current: number;
+  private readonly signing: Buffer;
 
-  constructor(private readonly keys: Map<number, Buffer>) {
+  /**
+   * `sessionKey`, when given, signs setup cookies, form tokens and pairing digests. Without it they derive from the
+   * lowest configured seal key, which stays configured through a rotation, so adding a new current key signs no one out.
+   */
+  constructor(private readonly keys: Map<number, Buffer>, sessionKey?: Buffer) {
     if (keys.size === 0) throw new Error('at least one seal key is required');
     for (const key of keys.values()) if (key.length !== 32) throw new Error('seal keys must be 32 bytes');
+    if (sessionKey && sessionKey.length !== 32) throw new Error('the session key must be 32 bytes');
     this.current = Math.max(...keys.keys());
+    const base = sessionKey ?? keys.get(Math.min(...keys.keys()))!;
+    this.signing = Buffer.from(hkdfSync('sha256', base, Buffer.alloc(0), 'nomi-connector/session-cookie/v1', 32));
   }
 
   seal(plain: string, aad: string): string {
@@ -43,14 +51,14 @@ export class Sealer {
     return !sealed.startsWith(`v${this.current}.`);
   }
 
-  /** A key for signing setup cookies, derived from the current seal key so the service needs one secret, not two. */
+  /** A key for signing setup cookies: from the session key when one is set, else from the lowest seal key version. */
   signingKey(): Buffer {
-    return Buffer.from(hkdfSync('sha256', this.keys.get(this.current)!, Buffer.alloc(0), 'nomi-connector/session-cookie/v1', 32));
+    return Buffer.from(this.signing);
   }
 
   /** A keyed digest for lookups by a secret value (for example a pairing code) without storing the value. */
   digest(value: string, purpose: string): string {
-    return createHmac('sha256', this.signingKey()).update(`${purpose}\u0000${value}`).digest('base64url');
+    return createHmac('sha256', this.signing).update(`${purpose}\u0000${value}`).digest('base64url');
   }
 }
 

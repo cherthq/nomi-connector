@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { getConnInfo } from '@hono/node-server/conninfo';
 import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { getCookie, setCookie } from 'hono/cookie';
@@ -9,6 +10,7 @@ import { compactSummary, type Ops } from '../ops.js';
 import type { Sealer } from '../seal.js';
 import type { SetupSession } from '../store/types.js';
 import { ASSET_CACHE, ASSETS } from './assets.js';
+import { StartLimiter, type StartLimits } from './limit.js';
 import { renderNotFound, renderServerError, renderPage } from './pages.js';
 
 /**
@@ -28,6 +30,8 @@ export interface WebDeps {
   clock?: () => Date;
   /** Readiness and the operator's activity counts. Without it `/readyz` answers 503 and the operator view has bindings only. */
   ops?: Ops;
+  /** Limits on starting a sign-in; the defaults suit one process. */
+  startLimits?: Partial<StartLimits>;
 }
 
 export type AppEnv = { Variables: { nonce: string } };
@@ -35,6 +39,21 @@ export type AppEnv = { Variables: { nonce: string } };
 export const MAX_POST_BYTES = 8 * 1024;
 const FOREIGN = 'This request did not come from this page. Reload the page and try again.';
 const BROKEN = 'Something went wrong. Try again in a moment.';
+export const START_LIMITED = 'Too many sign-ins were started from here. Wait a minute, then try again.';
+
+/**
+ * The client a sign-in start is counted for: the first address of `x-forwarded-for`, which the platform's proxy sets,
+ * else the socket's own address.
+ */
+function clientAddress(c: Context<AppEnv>): string {
+  const forwarded = c.req.header('x-forwarded-for')?.split(',')[0]?.trim();
+  if (forwarded) return forwarded.slice(0, 64);
+  try {
+    return getConnInfo(c).remote.address ?? 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
 
 export function createApp(deps: WebDeps): Hono<AppEnv> {
   const { setup, sealer, config, log, ops } = deps;
@@ -43,6 +62,7 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
   const cookieName = secure ? '__Host-nomi_setup' : 'nomi_setup';
   const signingKey = sealer.signingKey();
   const now = () => deps.clock?.() ?? new Date();
+  const starts = new StartLimiter(deps.startLimits, () => now().getTime());
 
   const sign = (id: string) => createHmac('sha256', signingKey).update(`nomi-setup-session\u0000${id}`).digest('base64url');
   const idFromCookie = (value: string | undefined): string | undefined => {
@@ -137,7 +157,7 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
     const view = await setup.view(session);
     let nomis: Array<{ id: string; name: string }> | undefined;
     let nomisError: string | null = null;
-    if (session && (view.step === 'choose' || (view.step === 'status' && view.reason === 'nomi_missing'))) {
+    if (session && (view.step === 'choose' || (view.step === 'status' && view.reason === 'nomi_missing' && !view.limited))) {
       try {
         nomis = await setup.nomis(session);
       } catch (error) {
@@ -153,7 +173,7 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
 
   /**
    * The page polls this while it waits: for Chert's approval of the sign-in, for the phone verification of a trial line,
-   * or for the pairing text.
+   * for the pairing text, or for the text that confirms the paired phone. `limited` is present while it is not confirmed.
    */
   app.get('/setup/status.json', async c => {
     let session = await sessionFrom(c);
@@ -168,15 +188,27 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
       // The poll may have ended the request or stored the line: answer from the session as it is now.
       session = await setup.openSession(session.id);
       if (!session) return c.json({ step: 'start' });
+    } else if (session.pairingDigest && !session.phoneVerifiedAt) {
+      await setup.pollConfirm(session);
+      session = await setup.openSession(session.id);
+      if (!session) return c.json({ step: 'start' });
     }
     writeCookie(c, session);
     const view = await setup.view(session, { limits: false });
-    return c.json({ step: view.step, state: view.state, reason: view.reason, calls: view.calls });
+    return c.json({ step: view.step, state: view.state, reason: view.reason, calls: view.calls, ...(view.limited ? { limited: true } : {}) });
   });
 
-  /** Starts (or restarts) Chert's browser sign-in. The only POST that may arrive without a session. */
+  /**
+   * Starts (or restarts) Chert's browser sign-in. The only POST that may arrive without a session, so it is limited per
+   * client and for everyone together before it makes a binding or asks Chert for anything.
+   */
   app.post('/setup/start', async c => {
     if (!sameOrigin(c)) return c.json({ ok: false, error: FOREIGN }, 403);
+    if (!starts.take(clientAddress(c))) {
+      log.warn('setup_start_limited');
+      c.header('Retry-After', String(starts.retryAfterSeconds));
+      return c.json({ ok: false, error: START_LIMITED }, 429);
+    }
     const current = await sessionFrom(c);
     if (current && !setup.checkCsrf(current, c.req.header('x-csrf-token'))) return c.json({ ok: false, error: FOREIGN }, 403);
     try {
@@ -214,6 +246,7 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
   step('/setup/nomi', async (session, form) => { await setup.chooseNomi(session, form.nomiId ?? ''); });
   step('/setup/phone', async (session, form) => pairingAnswer(await setup.setPhone(session, form.phone ?? '')));
   step('/setup/pair-code', async session => pairingAnswer(await setup.newPairingCode(session)));
+  step('/setup/confirm-code', async session => pairingAnswer(await setup.newConfirmCode(session)));
   step('/setup/recheck', async session => { await setup.recheckCalls(session); });
   step('/disconnect', async session => { await setup.disconnect(session.bindingId); });
 

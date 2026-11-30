@@ -51,6 +51,8 @@ export class FakeChert {
   allowance: any = { shared: true, plan: 'trial', trial_minutes_left: 25, trial_ends_at: '2026-12-14T00:00:00Z' };
   connectors: any[] = [];
   apiKeys = new Map<string, number>([[TOKENS.apiKey, 200], [TOKENS.readOnlyKey, 403]]);
+  /** What the shared message list returns, newest first as Chert lists it. */
+  messages: any[] = [];
   activateStatus = 200;
   sendStatus = 200;
   calls: Recorded[] = [];
@@ -98,7 +100,7 @@ export class FakeChert {
     if (key === 'GET /api/v1/shared-messages' || key === 'POST /api/v1/shared-messages') {
       const status = this.apiKeys.get(call.auth?.replace(/^Bearer /, '') ?? '') ?? 401;
       if (status !== 200) return refusal(status, 'refused');
-      if (call.method === 'GET') return ok({ items: [] });
+      if (call.method === 'GET') return ok({ items: this.messages });
       if (this.sendStatus !== 200) return refusal(this.sendStatus, 'refused');
       return ok({ id: 'out-1', state: 'queued' });
     }
@@ -256,10 +258,20 @@ export async function atPair(h: Harness) {
   return { session, code };
 }
 
+/** Signs in again to the project of a paired binding: a session that has not proved the phone. */
+export async function signedInAgain(h: Harness): Promise<SetupSession> {
+  const started = await h.setup.startSignIn(undefined);
+  h.chert.login = 'approved';
+  const result = await h.setup.pollSignIn(started);
+  if (result.status !== 'approved') throw new Error(`sign-in ${result.status}`);
+  return result.session;
+}
+
 /** Paired and ready. */
 export async function ready(h: Harness) {
   const { session, code } = await atPair(h);
   const paired = await h.setup.tryPair(session.bindingId, { id: 'in-1', text: code.code, maskedRecipient: '•••0100', createdAt: h.now() });
   if (!paired) throw new Error('pairing failed');
-  return session;
+  // The session as stored now: pairing proved the phone on it.
+  return (await h.store.getSetupSession(session.id))!;
 }

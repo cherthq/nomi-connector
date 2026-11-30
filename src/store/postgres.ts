@@ -101,6 +101,11 @@ const MIGRATIONS: { version: number; sql: string }[] = [
     // Delivery states in Chert's message list are matched to the journal by the reply's Chert id.
     sql: 'create index if not exists inbound_by_reply on inbound_messages (binding_id, reply_chert_id) where reply_chert_id is not null',
   },
+  {
+    version: 5,
+    // When a setup session proved the paired phone. A session that signed in again to a paired binding starts without.
+    sql: 'alter table setup_sessions add column if not exists phone_verified_at timestamptz',
+  },
 ];
 
 const BINDING_COLUMNS: Record<keyof BindingPatch, string> = {
@@ -154,7 +159,7 @@ function toSession(row: Row): SetupSession {
   return {
     id: row.id as string, bindingId: row.binding_id as string, deviceCodeSealed: (row.device_code_sealed as string) ?? null,
     pairingDigest: (row.pairing_digest as string) ?? null, pairingExpiresAt: date(row.pairing_expires_at),
-    onboardingSealed: (row.onboarding_sealed as string) ?? null,
+    onboardingSealed: (row.onboarding_sealed as string) ?? null, phoneVerifiedAt: date(row.phone_verified_at),
     expiresAt: new Date(row.expires_at as string), createdAt: new Date(row.created_at as string),
   };
 }
@@ -362,7 +367,7 @@ export class PostgresStore implements Store {
   async updateSetupSession(id: string, patch: SetupSessionPatch): Promise<SetupSession> {
     const columns: Record<keyof SetupSessionPatch, string> = {
       deviceCodeSealed: 'device_code_sealed', pairingDigest: 'pairing_digest', pairingExpiresAt: 'pairing_expires_at',
-      onboardingSealed: 'onboarding_sealed', expiresAt: 'expires_at',
+      onboardingSealed: 'onboarding_sealed', phoneVerifiedAt: 'phone_verified_at', expiresAt: 'expires_at',
     };
     const { sql, values } = assignments(patch, columns, 2);
     if (sql.length === 0) {

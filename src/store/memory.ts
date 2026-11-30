@@ -142,8 +142,8 @@ export class MemoryStore implements Store {
 
   async createSetupSession(bindingId: string, expiresAt: Date): Promise<SetupSession> {
     const session: SetupSession = {
-      id: randomUUID(), bindingId, deviceCodeSealed: null, pairingDigest: null, pairingExpiresAt: null, onboardingSealed: null, expiresAt,
-      createdAt: new Date(),
+      id: randomUUID(), bindingId, deviceCodeSealed: null, pairingDigest: null, pairingExpiresAt: null, onboardingSealed: null,
+      phoneVerifiedAt: null, expiresAt, createdAt: new Date(),
     };
     this.sessions.set(session.id, session);
     return { ...session };

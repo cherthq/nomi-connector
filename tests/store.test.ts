@@ -133,6 +133,12 @@ function contract(name: string, make: () => Promise<Store>) {
       expect((await store.updateSetupSession(session.id, { onboardingSealed: 'sealed-trial' })).onboardingSealed).toBe('sealed-trial');
       expect((await store.getSetupSession(session.id))?.onboardingSealed).toBe('sealed-trial');
       expect((await store.updateSetupSession(session.id, { onboardingSealed: null })).onboardingSealed).toBeNull();
+      // A session proves the paired phone once; the proof stays with it.
+      expect(session.phoneVerifiedAt).toBeNull();
+      const proven = new Date('2026-11-30T12:00:00Z');
+      expect((await store.updateSetupSession(session.id, { phoneVerifiedAt: proven })).phoneVerifiedAt?.getTime()).toBe(proven.getTime());
+      expect((await store.getSetupSession(session.id))?.phoneVerifiedAt?.getTime()).toBe(proven.getTime());
+      expect((await store.findSetupSessionByPairing('digest-1'))?.phoneVerifiedAt?.getTime()).toBe(proven.getTime());
       await store.deleteSetupSession(session.id);
       expect(await store.getSetupSession(session.id)).toBeUndefined();
       expect(await store.getSetupSession('not-a-uuid')).toBeUndefined();

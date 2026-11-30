@@ -340,7 +340,7 @@ const SCRIPT = `
     try {
       const res = await fetch('/setup/status.json', { credentials: 'same-origin', cache: 'no-store' });
       const body = await res.json();
-      if (body.step !== document.body.dataset.step) { location.reload(); return; }
+      if (body.step !== document.body.dataset.step || (document.body.dataset.limited === '1' && body.limited !== true)) { location.reload(); return; }
     } catch (error) { /* try again on the next round */ }
     schedule();
   };
@@ -360,7 +360,7 @@ const SCRIPT = `
     if (minutes && body.minutes) minutes.textContent = String(body.minutes);
     for (const el of document.querySelectorAll('[data-hide-on-code]')) el.hidden = true;
     live.hidden = false;
-    document.body.dataset.step = 'pair';
+    document.body.dataset.step = live.dataset.step || 'pair';
     document.body.dataset.poll = '3000';
     schedule();
   };
@@ -576,9 +576,10 @@ function lineInText(lineNumber: string | null): string {
   return `<strong${/^[+\d\s().-]+$/.test(lineNumber) ? ' class="nowrap"' : ''}>${esc(lineNumber)}</strong>`;
 }
 
-function pairLive(view: SetupView): string {
+/** The live code panel. On the status page it confirms the phone, and the page stays on the status step meanwhile. */
+function pairLive(view: SetupView, onStatus = false): string {
   const to = dialable(view.lineNumber);
-  return `<div id="pair-live" hidden>
+  return `<div id="pair-live"${onStatus ? ' data-step="status"' : ''} hidden>
 <p class="lead">From the phone ending in <strong id="pair-last4">${esc(view.ownerLast4 ?? '')}</strong>, text this code to ${lineInText(view.lineNumber)}:</p>
 <div class="codebox"><p class="code" id="pair-code" aria-live="polite"></p><button type="button" class="btn secondary copy" id="pair-copy" hidden>${ICON.copy}<span class="copy-label" aria-live="polite">Copy</span></button></div>
 ${to ? `<div class="actions"><a class="btn primary" id="pair-sms" data-to="${esc(to)}" href="sms:${esc(to)}">Open Messages</a></div>` : ''}
@@ -714,10 +715,13 @@ function attention(view: SetupView, chertOrigin: string, nomis: PageInput['nomis
   const paused = view.state === 'needs_attention';
   const box = (title: string, body: string) => attentionBox('attention-h', title, body);
   const recheck = form('/setup/recheck', '', submit('Check again'));
+  const confirmFirst = '<p>Confirm your phone below first. Then you can fix it here.</p>';
   switch (reason) {
     case 'nomi_key_invalid':
+      if (view.limited) return box('Reconnect Nomi', `<p>Nomi no longer accepts the saved Nomi API key, so your Nomi cannot answer.</p>${confirmFirst}`);
       return box('Reconnect Nomi', `<p>Nomi no longer accepts the saved Nomi API key, so your Nomi cannot answer. Paste a current key.</p><p>${NOMI_KEY_HOW}</p>${nomiKeyForm('Save Nomi key', 'nomi-key-fix')}`);
     case 'nomi_missing': {
+      if (view.limited) return box('Choose your Nomi again', `<p>Your chosen Nomi is no longer in your Nomi account, so texts are paused.</p>${confirmFirst}`);
       const pick = nomis?.length && !nomisError ? picker(nomis, 'Use this Nomi')
         : `<p class="error" role="alert">${esc(nomisError ?? 'Your Nomis could not be listed. Try again in a moment.')}</p>`;
       return box('Choose your Nomi again', `<p>Your chosen Nomi is no longer in your Nomi account. Choose a Nomi to turn texts back on, or paste the key of the account that has it.</p>${pick}${accordion('Paste a Nomi API key', `<p>${NOMI_KEY_HOW}</p>${nomiKeyForm('Save Nomi key', 'nomi-key-fix')}`, 'minor inline')}`);
@@ -736,6 +740,22 @@ function attention(view: SetupView, chertOrigin: string, nomis: PageInput['nomis
     default:
       return '';
   }
+}
+
+/** A session that signed in again proves the paired phone before it may change anything. */
+function confirmBox(view: SetupView): string {
+  const line = lineInText(view.lineNumber);
+  const intro = view.pairing.active
+    ? `<p class="hint">Your code is active. Codes are shown only once; if you lost it, get a new one.</p>`
+    : '';
+  return `<section class="box" aria-labelledby="confirm-h"><h2 id="confirm-h">Confirm it is you</h2>
+<div data-hide-on-code>
+<p>You signed in again, so this page shows your Nomi’s status. To change a key or your Nomi here, first text a short code from the phone ending in <strong>${esc(view.ownerLast4 ?? '')}</strong> to ${line}.</p>
+${intro}
+${form('/setup/confirm-code', '', submit(view.pairing.active ? 'Get a new code' : 'Get my code'))}
+</div>
+${pairLive(view, true)}
+</section>`;
 }
 
 function status(input: PageInput): string {
@@ -774,6 +794,7 @@ function status(input: PageInput): string {
   return `<div class="hero">${view.nomi ? avatar(nomi, true) : ''}<div class="hero-text"><h1>${esc(nomi.name)}</h1>
 <p class="chip ${chip[0]}">${chip[1]}</p></div></div>
 ${attention(view, chertOrigin, input.nomis, input.nomisError)}
+${view.limited ? confirmBox(view) : ''}
 ${loginEnded}
 ${view.lineNumber ? `<p class="line-label">Your Nomi’s number</p><p class="number">${esc(view.lineNumber)}</p>` : ''}
 ${actions}
@@ -790,8 +811,8 @@ ${accordion('<h2 id="limits-h">Costs and limits</h2>', list(limitsItems(view)))}
 </div>
 <section aria-labelledby="manage-h"><h2 class="manage-h" id="manage-h">Manage</h2>
 <div class="accordion">
-${accordion('Replace the Nomi API key', `<p>${NOMI_KEY_HOW}</p>${nomiKeyForm('Save Nomi key', 'nomi-key-manage')}`, 'minor')}
-${accordion('Replace the Chert API key', `${chertKeyHow(chertOrigin)}${chertKeyForm('Save key', 'chert-key-manage')}`, 'minor')}
+${view.limited ? '' : `${accordion('Replace the Nomi API key', `<p>${NOMI_KEY_HOW}</p>${nomiKeyForm('Save Nomi key', 'nomi-key-manage')}`, 'minor')}
+${accordion('Replace the Chert API key', `${chertKeyHow(chertOrigin)}${chertKeyForm('Save key', 'chert-key-manage')}`, 'minor')}`}
 ${accordion('Sign in with Chert again', `<p>Renews this connector’s Chert sign-in for another 30 days.</p>${signInForm('Sign in with Chert')}`, 'minor')}
 ${accordion('Disconnect', `<p>Your Nomi stops answering on this line at once, waiting texts are dropped, and this connector deletes your keys and phone number.</p>
 <p>Conversations already saved in Nomi stay in Nomi.</p>
@@ -840,6 +861,7 @@ function pollMs(view: SetupView): number {
   if (view.step === 'signin' && view.signIn) return Math.max(2000, view.signIn.intervalMs);
   if (view.step === 'trial_verify') return 3000;
   if (view.step === 'pair' && view.pairing.active) return 3000;
+  if (view.step === 'status' && view.limited && view.pairing.active) return 3000;
   return 0;
 }
 
@@ -888,7 +910,8 @@ export function renderPage(input: PageInput): string {
   const notice = view.notice ? `<div class="notice" role="status">${ICON.alert}<p>${esc(view.notice)}</p></div>` : '';
   const title = view.step === 'status' && view.nomi ? `${view.nomi.name} on Chert` : 'Link your Nomi';
   return layout({
-    title, nonce: input.nonce, csrf: input.csrf, attrs: ` data-step="${esc(view.step)}" data-poll="${pollMs(view)}"`,
+    title, nonce: input.nonce, csrf: input.csrf,
+    attrs: ` data-step="${esc(view.step)}" data-poll="${pollMs(view)}"${view.limited ? ' data-limited="1"' : ''}`,
     content: `${notice}${body(input)}`, voice: view.voice, notes: notes(view),
   });
 }

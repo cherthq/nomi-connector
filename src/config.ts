@@ -9,6 +9,8 @@ export interface Config {
   databaseUrl: string | undefined;
   /** Seal keys by version. The highest version seals; every listed version opens. */
   sealKeys: Map<number, Buffer>;
+  /** Signs setup cookies, form tokens and pairing digests when set; otherwise the lowest seal key version does. */
+  sessionKey?: Buffer;
   chertOrigin: string;
   relayOrigin: string;
   nomiOrigin: string;
@@ -61,11 +63,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (!Number.isInteger(thinkingCueMs) || thinkingCueMs < 0) throw new Error('VOICE_THINKING_CUE_MS must be 0 (off) or more');
   const operatorToken = env.OPERATOR_TOKEN;
   if (operatorToken !== undefined && operatorToken.length < 32) throw new Error('OPERATOR_TOKEN must be at least 32 characters');
+  const sessionKey = env.CONNECTOR_SESSION_KEY ? decodeKey(env.CONNECTOR_SESSION_KEY, 'CONNECTOR_SESSION_KEY') : undefined;
   return {
     port,
     publicOrigin,
     databaseUrl: env.DATABASE_URL || undefined,
     sealKeys,
+    sessionKey,
     chertOrigin: origin.parse(env.CHERT_ORIGIN ?? 'https://app.trychert.com'),
     relayOrigin: origin.parse(env.CHERT_RELAY_ORIGIN ?? 'https://connector-relay-production.up.railway.app'),
     nomiOrigin: origin.parse(env.NOMI_ORIGIN ?? 'https://api.nomi.ai'),

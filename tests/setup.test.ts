@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
-  PAIRING_ALPHABET, PAIRING_TTL_MS, SAY, SetupError, STATUS_SESSION_MS, TRIAL_POLL_MS, TRIAL_SAY, pairingCandidates,
+  PAIRING_ALPHABET, PAIRING_TTL_MS, SAY, SetupError, SetupService, STATUS_SESSION_MS, TRIAL_POLL_MS, TRIAL_SAY, pairingCandidates,
 } from '../src/core/setup.js';
+import { NomiClient } from '../src/nomi/client.js';
 import { fieldAad } from '../src/seal.js';
 import type { SetupSession } from '../src/store/types.js';
 import {
   atPair, atPhone, atTrial, CHERT_ORIGIN, CREDENTIAL_PATTERN, harness, type Harness, LINE, LINE_NUMBER, NOMI_A, NOMI_B, NOMI_KEY,
-  ONBOARDING_EXPIRES, OWNER_PHONE, PROJECT, ready, signedIn, TOKENS,
+  NOMI_ORIGIN, ONBOARDING_EXPIRES, OWNER_PHONE, PROJECT, ready, signedIn, signedInAgain, TOKENS,
 } from './helpers/setup-fakes.js';
 
 const OWNER_MASK = '•••0100';
@@ -122,6 +123,27 @@ describe('sign in with Chert', () => {
   });
 });
 
+describe('abandoned setups', () => {
+  it('closes a setup Chert never approved after an hour, and an approved one after a day', async () => {
+    const h = harness();
+    const unapproved = await h.setup.startSignIn(undefined);
+    const approved = await signedIn(h);
+    const touched = Math.max(...await Promise.all([unapproved, approved].map(async s => (await h.store.getBinding(s.bindingId))!.updatedAt.getTime())));
+    h.clock.t = touched + 59 * 60_000;
+    expect(await h.setup.sweepAbandoned()).toBe(0);
+    h.clock.t = touched + 60 * 60_000;
+    expect(await h.setup.sweepAbandoned()).toBe(1);
+    expect((await h.store.getBinding(unapproved.bindingId))!.state).toBe('disconnected');
+    expect(await h.store.getBinding(approved.bindingId)).toMatchObject({ state: 'setup', chertProjectId: PROJECT });
+    h.clock.t = touched + 24 * 60 * 60_000 - 1;
+    expect(await h.setup.sweepAbandoned()).toBe(0);
+    h.clock.t = touched + 24 * 60 * 60_000;
+    expect(await h.setup.sweepAbandoned()).toBe(1);
+    expect((await h.store.getBinding(approved.bindingId))!.state).toBe('disconnected');
+    expect(await h.store.getSecret(approved.bindingId, 'chert_login')).toBeUndefined();
+  });
+});
+
 describe('keys and the Nomi choice', () => {
   it('refuses a malformed, a wrong and a read-only Chert API key, and keeps none of them', async () => {
     const h = harness();
@@ -196,6 +218,14 @@ describe('pairing', () => {
     expect(await h.store.getBinding(session.bindingId)).toMatchObject({ ownerLast4: '0100' });
     expect(await h.store.getSecret(session.bindingId, 'owner_phone')).not.toContain('4155550100');
     expect(await h.secrets.get(session.bindingId, 'owner_phone')).toBe(OWNER_PHONE);
+  });
+
+  it('tells the supervisor once a setup can pair, so its message loop starts at once', async () => {
+    const h = harness();
+    const session = await atPhone(h);
+    expect(h.changed).not.toContain(session.bindingId);
+    await h.setup.setPhone(session, '+1 (415) 555-0100');
+    expect(h.changed).toContain(session.bindingId);
   });
 
   it('pairs on the code, any case, inside other words, from the owner phone; then the binding is ready and a confirmation is sent', async () => {
@@ -629,5 +659,201 @@ describe('free trial line', () => {
     expect(all).toContain('shared_no_capacity');
     expect(all).not.toMatch(CREDENTIAL_PATTERN);
     for (const secret of [TOKENS.login, LINE_NUMBER, '6505550123', '/cli/onboarding', 'nomi-trial-']) expect(all).not.toContain(secret);
+  });
+});
+
+describe('a session that signs in again to a paired binding', () => {
+  const NOMI_KEY_2 = '66666666-6666-4666-8666-666666666666';
+  const msg = (id: string, text: string | null, mask: string | null = OWNER_MASK, at?: Date) => ({ id, text, maskedRecipient: mask, createdAt: at ?? new Date() });
+
+  it('sees the status and may disconnect, but changes no key, Nomi or phone until it proves the phone', async () => {
+    const h = harness({ voice: true });
+    const first = await ready(h);
+    const again = await signedInAgain(h);
+    expect(again.bindingId).toBe(first.bindingId);
+    expect(again.phoneVerifiedAt).toBeNull();
+    expect(await h.setup.view(again)).toMatchObject({ step: 'status', limited: true });
+    expect(await h.setup.view((await h.store.getSetupSession(first.id))!)).toMatchObject({ step: 'status', limited: false });
+    const before = await h.store.getBinding(first.bindingId);
+    const nomiCalls = h.nomi.calls.length;
+    h.nomi.keys.add(NOMI_KEY_2);
+    for (const attempt of [h.setup.setNomiKey(again, NOMI_KEY_2), h.setup.setChertApiKey(again, TOKENS.apiKey), h.setup.nomis(again)]) {
+      const error = await refusal(attempt);
+      expect(error).toMatchObject({ code: 'phone_unproven', status: 403, message: SAY.phoneUnproven });
+    }
+    await h.store.updateBinding(first.bindingId, { state: 'needs_attention', reason: 'nomi_missing' });
+    expect((await refusal(h.setup.chooseNomi(again, NOMI_B))).code).toBe('phone_unproven');
+    expect((await refusal(h.setup.setPhone(again, '+1 415 555 0199'))).code).toBe('wrong_step');
+    expect((await refusal(h.setup.newPairingCode(again))).code).toBe('wrong_step');
+    expect(h.nomi.calls.length).toBe(nomiCalls);
+    expect(await h.secrets.get(first.bindingId, 'nomi_api_key')).toBe(NOMI_KEY);
+    expect(await h.secrets.get(first.bindingId, 'owner_phone')).toBe(OWNER_PHONE);
+    expect(await h.store.getBinding(first.bindingId)).toMatchObject({ nomiId: before!.nomiId, ownerLast4: '0100' });
+    // Only the chosen Nomi's avatar shows.
+    expect(await h.setup.avatar(again, NOMI_B)).toBeUndefined();
+    expect(await h.setup.avatar(again, NOMI_A)).toBeDefined();
+  });
+
+  it('proves the phone with a fresh code texted from the paired phone, in any case, once', async () => {
+    const h = harness();
+    const first = await ready(h);
+    const again = await signedInAgain(h);
+    const code = await h.setup.newConfirmCode(again);
+    expect(code.code).toMatch(new RegExp(`^[${PAIRING_ALPHABET}]{6}$`));
+    expect(code).toMatchObject({ ownerLast4: '0100', lineNumber: LINE_NUMBER });
+    expect(code.expiresAt.getTime()).toBe(h.now().getTime() + PAIRING_TTL_MS);
+    const stored = (await h.store.getSetupSession(again.id))!;
+    expect(stored.pairingDigest).toBe(h.sealer.digest(code.code, 'pairing'));
+    expect(JSON.stringify(stored)).not.toContain(code.code);
+    expect(await h.setup.view(stored)).toMatchObject({ limited: true, pairing: { active: true } });
+
+    const wrong = [...code.code].map(ch => (ch === 'A' ? 'B' : 'A')).join('');
+    expect(await h.setup.tryConfirm(first.bindingId, msg('c1', wrong))).toBe(false);
+    expect(await h.setup.tryConfirm(first.bindingId, msg('c2', code.code, '•••9999'))).toBe(false);
+    expect(await h.setup.tryConfirm(first.bindingId, msg('c3', code.code, null))).toBe(false);
+    expect(await h.setup.tryConfirm(first.bindingId, msg('c4', null))).toBe(false);
+    expect(await h.setup.tryConfirm(first.bindingId, msg('c5', 'hello there friend'))).toBe(false);
+    expect((await h.store.getSetupSession(again.id))!.phoneVerifiedAt).toBeNull();
+
+    expect(await h.setup.tryConfirm(first.bindingId, msg('c6', `  ${code.code.toLowerCase()} `))).toBe(true);
+    const proven = (await h.store.getSetupSession(again.id))!;
+    expect(proven.phoneVerifiedAt?.getTime()).toBe(h.now().getTime());
+    expect(proven.pairingDigest).toBeNull();
+    // The loop may offer the same text again; a new text with the spent code proves nothing.
+    expect(await h.setup.tryConfirm(first.bindingId, msg('c6', code.code))).toBe(true);
+    expect(await h.setup.tryConfirm(first.bindingId, msg('c7', code.code))).toBe(false);
+    expect(await h.setup.view(proven)).toMatchObject({ step: 'status', limited: false });
+    h.nomi.keys.add(NOMI_KEY_2);
+    await h.setup.setNomiKey(proven, NOMI_KEY_2);
+    expect(await h.secrets.get(first.bindingId, 'nomi_api_key')).toBe(NOMI_KEY_2);
+    // A session that proved the phone needs no code.
+    expect((await refusal(h.setup.newConfirmCode(proven))).code).toBe('wrong_step');
+    expect((await refusal(h.setup.newConfirmCode((await h.store.getSetupSession(first.id))!))).code).toBe('wrong_step');
+  });
+
+  it('refuses an expired code, a code of another binding, and a confirmation code as a pairing code', async () => {
+    const h = harness();
+    const first = await ready(h);
+    const again = await signedInAgain(h);
+    const code = await h.setup.newConfirmCode(again);
+    expect(await h.setup.tryConfirm('99999999-9999-4999-8999-999999999999', msg('x1', code.code))).toBe(false);
+    expect(await h.setup.tryPair(first.bindingId, msg('x2', code.code))).toBe(false);
+    h.advance(PAIRING_TTL_MS + 1);
+    expect(await h.setup.tryConfirm(first.bindingId, msg('x3', code.code))).toBe(false);
+    expect((await h.store.getSetupSession(again.id))!.phoneVerifiedAt).toBeNull();
+    const fresh = await h.setup.newConfirmCode(again);
+    expect(await h.setup.tryConfirm(first.bindingId, msg('x4', fresh.code))).toBe(true);
+  });
+
+  it('still knows a live code after a restart, once the page asks again', async () => {
+    const h = harness();
+    const first = await ready(h);
+    const again = await signedInAgain(h);
+    const code = await h.setup.newConfirmCode(again);
+    const restarted = new SetupService({
+      store: h.store, secrets: h.secrets, sealer: h.sealer, control: h.control, config: h.config, log: h.log, hooks: { bindingChanged: () => {} },
+      clock: h.now, nomi: apiKey => new NomiClient({ apiKey, origin: NOMI_ORIGIN, fetch: h.nomi.fetch }),
+    });
+    expect(await restarted.tryConfirm(first.bindingId, msg('r1', code.code))).toBe(false);
+    await restarted.view((await h.store.getSetupSession(again.id))!);
+    expect(await restarted.tryConfirm(first.bindingId, msg('r2', code.code))).toBe(true);
+  });
+
+  it('reads the texts itself for a binding that needs attention, at most every two seconds', async () => {
+    const h = harness();
+    const first = await ready(h);
+    await h.store.updateBinding(first.bindingId, { state: 'needs_attention', reason: 'nomi_key_invalid' });
+    const again = await signedInAgain(h);
+    const code = await h.setup.newConfirmCode(again);
+    const reads = () => h.chert.find('GET', '/api/v1/shared-messages').length;
+    const before = reads();
+    h.chert.messages = [
+      { id: 'other', line_id: LINE, direction: 'inbound', masked_recipient: '•••9999', text: code.code, created_at: h.now().toISOString() },
+      { id: 'out', line_id: LINE, direction: 'outbound', masked_recipient: OWNER_MASK, text: code.code, created_at: h.now().toISOString() },
+    ];
+    await h.setup.pollConfirm((await h.store.getSetupSession(again.id))!);
+    expect(reads()).toBe(before + 1);
+    expect((await h.store.getSetupSession(again.id))!.phoneVerifiedAt).toBeNull();
+    h.chert.messages.unshift({ id: 'mine', line_id: LINE, direction: 'inbound', masked_recipient: OWNER_MASK, text: code.code, created_at: h.now().toISOString() });
+    await h.setup.pollConfirm((await h.store.getSetupSession(again.id))!);
+    expect(reads()).toBe(before + 1);
+    h.advance(TRIAL_POLL_MS);
+    await h.setup.pollConfirm((await h.store.getSetupSession(again.id))!);
+    expect(reads()).toBe(before + 2);
+    const proven = (await h.store.getSetupSession(again.id))!;
+    expect(proven.phoneVerifiedAt).not.toBeNull();
+    await h.setup.setNomiKey(proven, NOMI_KEY);
+    expect(await h.store.getBinding(first.bindingId)).toMatchObject({ state: 'ready', reason: null });
+  });
+
+  it('may replace a Chert API key that stopped working, since then no text can prove the phone', async () => {
+    const h = harness();
+    const first = await ready(h);
+    await h.store.updateBinding(first.bindingId, { state: 'needs_attention', reason: 'chert_key_invalid' });
+    const again = await signedInAgain(h);
+    await h.setup.setChertApiKey(again, TOKENS.apiKey);
+    expect(await h.store.getBinding(first.bindingId)).toMatchObject({ state: 'ready', reason: null });
+    // Once it works again, any other change waits for the phone.
+    expect((await refusal(h.setup.setChertApiKey(again, TOKENS.apiKey))).code).toBe('phone_unproven');
+  });
+});
+
+describe('owner notices', () => {
+  const NOMI_KEY_2 = '66666666-6666-4666-8666-666666666666';
+  const CHERT_KEY_2 = `ftk_${'M'.repeat(64)}`;
+  const notices = (h: Harness) => h.chert.find('POST', '/api/v1/shared-messages').filter(c => !String(c.body.text).startsWith('Paired with'));
+
+  it('texts the owner when the Nomi, the Nomi key or the Chert key changes, and on disconnect, naming no key', async () => {
+    const h = harness({ voice: true });
+    const session = await ready(h);
+    h.nomi.keys.add(NOMI_KEY_2);
+    h.chert.apiKeys.set(CHERT_KEY_2, 200);
+
+    // The same key again changes nothing.
+    await h.setup.setNomiKey(session, NOMI_KEY);
+    await h.setup.setChertApiKey(session, TOKENS.apiKey);
+    expect(notices(h)).toHaveLength(0);
+
+    await h.setup.setNomiKey(session, NOMI_KEY_2);
+    await h.store.updateBinding(session.bindingId, { state: 'needs_attention', reason: 'nomi_missing' });
+    await h.setup.chooseNomi(session, NOMI_B);
+    await h.setup.setChertApiKey(session, CHERT_KEY_2);
+    await h.setup.disconnect(session.bindingId);
+
+    const sent = notices(h);
+    expect(sent.map(c => c.body.text)).toEqual([
+      'Chert: The Nomi API key of your Nomi link on this line was replaced. If you did not do this, open http://localhost:8080 to check it.',
+      'Chert: Bo now answers your texts and calls on this line. If you did not choose this, open http://localhost:8080 to check it.',
+      'Chert: The Chert API key of your Nomi link on this line was replaced. If you did not do this, open http://localhost:8080 to check it.',
+      'Chert: Your Nomi was disconnected from this line, so texts and calls here no longer reach it. To link it again, open http://localhost:8080.',
+    ]);
+    for (const call of sent) {
+      expect(call.body).toMatchObject({ line_id: LINE, recipient: OWNER_PHONE });
+      expect(call.project).toBe(PROJECT);
+      expect(call.idempotency).toMatch(/^nomi-change-[A-Za-z0-9_-]{20,}$/);
+      expect(JSON.stringify(call.body)).not.toMatch(CREDENTIAL_PATTERN);
+      for (const secret of [NOMI_KEY, NOMI_KEY_2]) expect(JSON.stringify(call.body)).not.toContain(secret);
+    }
+    expect(new Set(sent.map(c => c.idempotency)).size).toBe(sent.length);
+    expect(await h.store.getSecret(session.bindingId, 'chert_api_key')).toBeUndefined();
+  });
+
+  it('sends with the new Chert key when the old one no longer works', async () => {
+    const h = harness();
+    const session = await ready(h);
+    h.chert.apiKeys.set(CHERT_KEY_2, 200);
+    h.chert.apiKeys.set(TOKENS.apiKey, 401);
+    await h.store.updateBinding(session.bindingId, { state: 'needs_attention', reason: 'chert_key_invalid' });
+    await h.setup.setChertApiKey(session, CHERT_KEY_2);
+    const sent = notices(h);
+    expect(sent.at(-1)!.auth).toBe(`Bearer ${CHERT_KEY_2}`);
+    expect(sent.at(-1)!.body.text).toContain('Chert API key');
+  });
+
+  it('texts no one for a setup that was never paired', async () => {
+    const h = harness();
+    const { session } = await atPair(h);
+    await h.setup.disconnect(session.bindingId);
+    expect(h.chert.find('POST', '/api/v1/shared-messages')).toHaveLength(0);
   });
 });

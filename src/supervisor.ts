@@ -1,5 +1,6 @@
 import type { Logger } from './log.js';
 import type { Binding, Store } from './store/types.js';
+import type { Companions } from './core/companion.js';
 import type { MessageLoop } from './core/messages.js';
 
 /** Something that holds a binding's line for calls while it runs. */
@@ -18,6 +19,8 @@ export interface SupervisorDeps {
   lineHolder(binding: Binding): Holder | undefined;
   /** How often bindings are re-read even without a change signal. */
   reconcileMs?: number;
+  /** The companions of the message loops and line holders; a binding no longer served gives its entry back. */
+  companions?: Pick<Companions, 'release'>;
 }
 
 interface Running {
@@ -28,12 +31,16 @@ interface Running {
 }
 
 /**
- * Keeps one message loop for each binding in setup or ready, and one line holder for each ready binding with calls.
- * Work stops as soon as a binding leaves those states (needs attention, disconnected). Each loop reads Chert on its own
- * timer, fast while its conversation is active and slower while it is quiet.
+ * Keeps one message loop for each ready binding and for each setup that can pair, and one line holder for each ready
+ * binding with calls. A setup gets its loop only once it has a Chert API key, a project, a line and a phone with a
+ * pairing code: before that there is no text to wait for, so a setup nobody finishes costs no reads. Work stops as soon
+ * as a binding leaves those states (needs attention, disconnected). Each loop reads Chert on its own timer, fast while
+ * its conversation is active and slower while it is quiet.
  */
 export class Supervisor {
   private readonly running = new Map<string, Running>();
+  /** Bindings no longer served whose companion was still busy; tried again on each reconcile. */
+  private readonly releasing = new Set<string>();
   private reconcileTimer: ReturnType<typeof setInterval> | undefined;
   private reconciling: Promise<void> | undefined;
   private again = false;
@@ -76,7 +83,8 @@ export class Supervisor {
     const bindings = await this.deps.store.listBindings(['setup', 'ready', 'needs_attention']);
     const wanted = new Set<string>();
     for (const binding of bindings) {
-      const wantLoop = binding.state === 'setup' || binding.state === 'ready';
+      const wantLoop = binding.state === 'ready'
+        || (binding.state === 'setup' && (Boolean(this.running.get(binding.id)?.loop) || await this.canPair(binding)));
       const wantHolder = binding.state === 'ready' && Boolean(binding.connectorBindingId);
       if (!wantLoop && !wantHolder) continue;
       wanted.add(binding.id);
@@ -105,8 +113,18 @@ export class Supervisor {
       running.loop?.stop();
       await running.holder?.stop().catch(error => this.deps.log.error('holder_stop_failed', { binding_id: id, error }));
       this.running.delete(id);
+      this.releasing.add(id);
       this.deps.log.info('binding_released', { binding_id: id });
     }
+    for (const id of this.releasing) {
+      if (wanted.has(id) || !this.deps.companions || this.deps.companions.release(id)) this.releasing.delete(id);
+    }
+  }
+
+  /** A setup can pair once a code was issued for a phone: it has a project, a line, the phone's last four and a Chert key. */
+  private async canPair(binding: Binding): Promise<boolean> {
+    if (!binding.chertProjectId || !binding.chertLineId || !binding.ownerLast4) return false;
+    return (await this.deps.store.getSecret(binding.id, 'chert_api_key')) !== undefined;
   }
 
   /** Stops every loop and closes every relay socket at once (SIGTERM). */

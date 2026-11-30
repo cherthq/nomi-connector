@@ -29,7 +29,7 @@ variable at it.
 | `src/main.ts` | Process entry: configuration, logger, SIGTERM |
 | `src/service.ts` | Wires the store, setup, message loops, line holders and web pages; the end-to-end test starts it |
 | `src/config.ts` | Every environment setting, validated at start |
-| `src/supervisor.ts` | One message loop per binding in setup or ready, one line holder per ready binding with calls |
+| `src/supervisor.ts` | One message loop per ready binding and per setup that can pair, one line holder per ready binding with calls |
 | `src/core/messages.ts` | The iMessage loop: poll, journal, Nomi, reply |
 | `src/core/calls.ts` | The line holder: relay connection, call decisions, call lifecycle |
 | `src/core/setup.ts` | Setup steps, phone pairing and disconnect, without HTTP |
