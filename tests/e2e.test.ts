@@ -120,6 +120,7 @@ class FakeVoice implements VoiceRunner {
     return {
       joined: Promise.resolve(), ended,
       greet: () => { entry.greeted += 1; },
+      notice: () => {},
       bridgeSeen: () => true,
       metrics: () => ({ turns: 1 }),
       end: async reason => finish(reason),

@@ -4,7 +4,7 @@ import { NomiError } from '../src/nomi/client.js';
 import { CallMetrics, percentile } from '../src/voice/metrics.js';
 import { THINKING_CUES, ThinkingCues, greetingFor, lineForError, speakable } from '../src/voice/speech.js';
 import { answerTurn } from '../src/voice/turn.js';
-import { unsentUserTurn } from '../src/voice/session.js';
+import { quietMoment, unsentUserTurn } from '../src/voice/session.js';
 import { llm } from '@livekit/agents';
 
 describe('speakable replies', () => {
@@ -186,6 +186,17 @@ describe('caller words for the next Nomi message', () => {
   });
 });
 
+describe('a connector line said on its own', () => {
+  it('waits for a moment when nobody talks and no answer is on its way', () => {
+    expect(quietMoment('listening', 'listening')).toBe(true);
+    expect(quietMoment('listening', 'idle')).toBe(true);
+    expect(quietMoment('speaking', 'listening')).toBe(false);
+    expect(quietMoment('listening', 'thinking')).toBe(false);
+    expect(quietMoment('listening', 'speaking')).toBe(false);
+    expect(quietMoment('listening', 'initializing')).toBe(false);
+  });
+});
+
 describe('call metrics', () => {
   it('reports counts and percentiles in whole milliseconds, no words', () => {
     const metrics = new CallMetrics();
@@ -195,7 +206,7 @@ describe('call metrics', () => {
     metrics.greetingMs = 812.6;
     metrics.greetingPrepared = true;
     expect(metrics.toRecord()).toEqual({
-      turns: 3, interruptions: 0, thinking_cues: 0, nomi_errors: 0, held_turns: 0, first_audio_p50_ms: 1200, first_audio_max_ms: 3000,
+      turns: 3, interruptions: 0, thinking_cues: 0, nomi_errors: 0, held_turns: 0, notices: 0, first_audio_p50_ms: 1200, first_audio_max_ms: 3000,
       nomi_p50_ms: 4000, nomi_max_ms: 4000, greeting_ms: 813, greeting_prepared: 1,
     });
     metrics.greetingPrepared = false;

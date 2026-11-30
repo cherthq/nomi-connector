@@ -42,6 +42,7 @@ class FakeVoiceCall implements VoiceCall {
   readonly joined: Promise<void>;
   readonly ended: Promise<string>;
   greeted = 0;
+  readonly notices: string[] = [];
   endedWith: string | undefined;
   bridge = false;
   private resolveJoined!: () => void;
@@ -54,6 +55,7 @@ class FakeVoiceCall implements VoiceCall {
   }
 
   greet(): void { this.greeted += 1; }
+  notice(line: string): void { this.notices.push(line); }
   bridgeSeen(): boolean { return this.bridge; }
   metrics(): Record<string, number> { return { turns: 2, greeting_ms: 700 }; }
 
@@ -254,6 +256,48 @@ describe('line holder', () => {
     expect(h.rooms.deleted).toEqual([`nomi-${call.call_id.toLowerCase()}`]);
     expect(h.companions.get(h.binding.id).activeCall).toBeNull();
     expect(h.holder.status().call).toBeNull();
+  });
+
+  it('warns once, before the call runs out of time, only once the call was greeted', async () => {
+    h.deps.options = { ...h.deps.options, expiryWarningMs: 4800 };
+    h.holder = new LineHolder(h.deps);
+    h.readiness.push('ready');
+    const { socket, live } = await connected();
+    const now = Date.now();
+    const call = offer(live, { resource_expires_at: now + 5200 });
+    relay.send(socket, call);
+    expect(await relay.frame(socket, f => f.type === 'call.decision')).toMatchObject({ action: 'accept' });
+    const voice = h.voice.calls[0]!;
+    await eventually(() => voice.greeted === 1);
+    expect(voice.notices).toEqual([]);
+    await eventually(() => voice.notices.length === 1);
+    expect(voice.notices).toEqual(['We are almost out of time on this call.']);
+    expect(Date.now()).toBeGreaterThanOrEqual(now + 5200 - 4800 - 50);
+  });
+
+  it('never warns a call that was not greeted, or one that already ended', async () => {
+    h.deps.options = { ...h.deps.options, expiryWarningMs: 4800 };
+    h.holder = new LineHolder(h.deps);
+    const { socket, live } = await connected();
+    // Never ready: no greeting, so no warning.
+    const silent = offer(live, { resource_expires_at: Date.now() + 5200 });
+    relay.send(socket, silent);
+    expect(await relay.frame(socket, f => f.type === 'call.decision' && f.call_id === silent.call_id)).toMatchObject({ action: 'accept' });
+    await new Promise(resolve => setTimeout(resolve, 600));
+    expect(h.voice.calls[0]!.greeted).toBe(0);
+    expect(h.voice.calls[0]!.notices).toEqual([]);
+    relay.send(socket, lifecycle(silent, live, 'ended', 1));
+    await eventually(() => h.holder.status().call === null);
+    // Greeted, then ended before the warning was due.
+    h.readiness.push('ready');
+    const ended = offer(live, { resource_expires_at: Date.now() + 5500 });
+    relay.send(socket, ended);
+    expect(await relay.frame(socket, f => f.type === 'call.decision' && f.call_id === ended.call_id)).toMatchObject({ action: 'accept' });
+    await eventually(() => h.voice.calls[1]!.greeted === 1);
+    relay.send(socket, lifecycle(ended, live, 'ended', 2));
+    await eventually(() => h.holder.status().call === null);
+    await new Promise(resolve => setTimeout(resolve, 800));
+    expect(h.voice.calls[1]!.notices).toEqual([]);
   });
 
   it('ends the call when the bridge leaves the room', async () => {

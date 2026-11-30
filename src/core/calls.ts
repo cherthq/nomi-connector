@@ -12,7 +12,7 @@ import { NomiError, type NomiClient } from '../nomi/client.js';
 import type { AttentionReason, Binding, CallRecord, CallState, Store } from '../store/types.js';
 import type { CallRooms } from '../voice/room.js';
 import type { VoiceCall, VoiceRunner } from '../voice/session.js';
-import { greetingFor } from '../voice/speech.js';
+import { ENDING_SOON, greetingFor } from '../voice/speech.js';
 import type { Companions } from './companion.js';
 import type { Secrets } from './secrets.js';
 
@@ -41,6 +41,8 @@ export interface LineHolderOptions {
   acceptVideo?: boolean;
   /** Kept after the call's resource expiry before the call is ended from this side. */
   expiryGraceMs?: number;
+  /** How long before the call's time runs out the caller is told so, once. */
+  expiryWarningMs?: number;
   /** When Chert's call state cannot be read: how long after the bridge joins the greeting is said anyway. */
   unsignalledGreetingDelayMs?: number;
   /** How long the Nomi's profile (its gender, for the call voice) is used before it is read again. */
@@ -83,6 +85,9 @@ interface LiveCall {
   voice?: VoiceCall;
   usesCompanion: boolean;
   expiry?: ReturnType<typeof setTimeout>;
+  warning?: ReturnType<typeof setTimeout>;
+  /** When the call's time runs out: its resources, or the bridge's token if that ends first. */
+  endsAt?: number;
   readyAt?: number;
   finishing?: Promise<void>;
 }
@@ -100,6 +105,7 @@ interface LineHolderEvents {
 const PREPARE_MARGIN_MS = 250;
 const SETTLED_LIMIT = 64;
 const PROFILE_TTL_MS = 10 * 60_000;
+const EXPIRY_WARNING_MS = 20_000;
 
 export class LineHolder extends EventEmitter<LineHolderEvents> {
   private relay: RelayConnection | undefined;
@@ -263,9 +269,10 @@ export class LineHolder extends EventEmitter<LineHolderEvents> {
       });
       await within(call.voice.joined);
       budget.assert(true);
+      call.endsAt = Math.min(frame.resource_expires_at, bridge.expiresAt);
       const decision = acceptFor(frame, {
         livekitUrl: this.deps.rooms.livekitUrl, participantToken: bridge.token, remoteParticipantIdentity: agent.identity,
-        sessionExpiresAt: Math.min(frame.resource_expires_at, bridge.expiresAt),
+        sessionExpiresAt: call.endsAt,
       });
       if (call.stop.signal.aborted) throw new Fault('terminal');
       if (!this.deps.companions.get(this.bindingId).beginCall(call.callId)) throw new Fault('agent_capacity_exhausted');
@@ -331,6 +338,14 @@ export class LineHolder extends EventEmitter<LineHolderEvents> {
     call.expiry = setTimeout(() => void this.finish(call, 'ended', 'resource_expired'),
       Math.max(0, call.frame.resource_expires_at + graceMs - this.clock.wall()));
     call.expiry.unref?.();
+    const warnIn = (call.endsAt ?? call.frame.resource_expires_at) - (this.deps.options?.expiryWarningMs ?? EXPIRY_WARNING_MS) - this.clock.wall();
+    if (warnIn > 0) {
+      call.warning = setTimeout(() => {
+        // Only a call that is under way is warned: one never greeted has nobody to tell.
+        if (!isOver(call) && call.readyAt !== undefined) call.voice?.notice(ENDING_SOON);
+      }, warnIn);
+      call.warning.unref?.();
+    }
     void this.awaitBridgeReady(call);
   }
 
@@ -444,6 +459,7 @@ export class LineHolder extends EventEmitter<LineHolderEvents> {
     call.phase = 'ended';
     call.stop.abort();
     clearTimeout(call.expiry);
+    clearTimeout(call.warning);
     if (this.call === call) this.call = undefined;
     if (call.usesCompanion) this.deps.companions.get(this.bindingId).endCall(call.callId);
     this.settled.set(call.key, { digest: digestOf(call.frame), decision: declineFor(call.frame, 'terminal'), ended: true });

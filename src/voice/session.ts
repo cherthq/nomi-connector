@@ -43,6 +43,11 @@ export interface VoiceCall {
   readonly ended: Promise<string>;
   /** Speaks the greeting once, as soon as the session can. */
   greet(): void;
+  /**
+   * Speaks a short connector line once per call, at the next quiet moment: never over the caller or over an answer.
+   * It never goes to Nomi.
+   */
+  notice(line: string): void;
   /** True once the bridge has been in the room. */
   bridgeSeen(): boolean;
   /** Turn counts and timings, no words. */
@@ -180,6 +185,10 @@ class LiveKitVoiceCall implements VoiceCall {
   private turnEndedAt: number | undefined;
   private greetAskedAt: number | undefined;
   private greeted = false;
+  private noticed = false;
+  private pendingNotice: string | undefined;
+  private userState: voice.UserState = 'listening';
+  private agentState: voice.AgentState = 'initializing';
   private readonly speech: StreamingSpeech;
   private readonly greetingAudio: PreparedSpeech;
   private readonly cues = new ThinkingCues();
@@ -206,6 +215,13 @@ class LiveKitVoiceCall implements VoiceCall {
     if (this.greetAskedAt !== undefined || this.finished) return;
     this.greetAskedAt = Date.now();
     if (this.live) this.sayGreeting();
+  }
+
+  notice(line: string): void {
+    if (this.noticed || this.finished) return;
+    this.noticed = true;
+    this.pendingNotice = line;
+    this.sayNoticeWhenQuiet();
   }
 
   bridgeSeen(): boolean {
@@ -285,6 +301,7 @@ class LiveKitVoiceCall implements VoiceCall {
     }
     this.live = true;
     if (this.greetAskedAt !== undefined) this.sayGreeting();
+    this.sayNoticeWhenQuiet();
   }
 
   private turn(text: string, markSent: () => void): ReadableStream<string | typeof FlushSentinel> {
@@ -322,12 +339,31 @@ class LiveKitVoiceCall implements VoiceCall {
     }
   }
 
+  private sayNoticeWhenQuiet(): void {
+    const line = this.pendingNotice;
+    if (line === undefined || !this.session || !this.live || this.finished) return;
+    if (!quietMoment(this.userState, this.agentState)) return;
+    this.pendingNotice = undefined;
+    // A turn whose answer had nothing to say must not time its first audio by this line.
+    this.turnEndedAt = undefined;
+    this.stats.notices += 1;
+    try {
+      this.session.say(line, { allowInterruptions: true, addToChatCtx: false });
+    } catch {
+      this.log.warn('voice_notice_failed', { call_id: this.spec.callId });
+    }
+  }
+
   private watch(session: voice.AgentSession): void {
     const events = voice.AgentSessionEventTypes;
     session.on(events.UserStateChanged, event => {
+      this.userState = event.newState;
       if (event.newState === 'listening' && event.oldState === 'speaking') this.speechEndedAt = event.speechTimestamp ?? event.createdAt;
+      this.sayNoticeWhenQuiet();
     });
     session.on(events.AgentStateChanged, event => {
+      this.agentState = event.newState;
+      this.sayNoticeWhenQuiet();
       if (event.newState !== 'speaking') return;
       const now = Date.now();
       if (this.turnEndedAt !== undefined) {
@@ -347,6 +383,11 @@ class LiveKitVoiceCall implements VoiceCall {
       void this.end(event.reason === voice.CloseReason.PARTICIPANT_DISCONNECTED ? 'bridge_left' : event.reason === voice.CloseReason.ERROR ? 'voice_error' : 'session_closed');
     });
   }
+}
+
+/** Nobody is talking and no answer is on its way. */
+export function quietMoment(user: voice.UserState, agent: voice.AgentState): boolean {
+  return user !== 'speaking' && (agent === 'listening' || agent === 'idle');
 }
 
 function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {

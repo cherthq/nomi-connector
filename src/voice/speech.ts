@@ -41,6 +41,9 @@ const ERROR_LINES: Record<NomiErrorKind, string> = {
   rejected: 'Your Nomi could not take that message.',
 };
 
+/** Said once, about 20 seconds before the call's time runs out, so the end does not come as a surprise. */
+export const ENDING_SOON = 'We are almost out of time on this call.';
+
 export function lineForError(kind: NomiErrorKind | undefined): string {
   return kind ? ERROR_LINES[kind] : ERROR_LINES.rejected;
 }
