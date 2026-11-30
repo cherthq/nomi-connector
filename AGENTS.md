@@ -41,6 +41,9 @@ variable at it.
 | `src/store/` | `Store` interface, Postgres and in-memory implementations |
 | `src/web/` | Setup and status pages, health and operator routes |
 | `src/seal.ts`, `src/log.ts` | Sealing at rest and redacted structured logs |
+| `src/ops.ts` | Readiness check and the operator view's counts (numbers only, no identities beyond binding ids) |
+| `scripts/smoke.ts` | Post-deploy smoke test: `node scripts/smoke.ts <base URL>`; set `OPERATOR_TOKEN` to include the operator check |
+| `scripts/voice-smoke.ts` | Live call voice test on a LiveKit project with a stand-in reply; prints timings only |
 
 ## Invariants: do not break these
 
