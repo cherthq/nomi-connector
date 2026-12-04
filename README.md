@@ -165,16 +165,6 @@ request.
 - [Nomi API](https://api.nomi.ai/docs/)
 - [Chert documentation](https://docs.trychert.com)
 
-## Typing indicators
-
-While a paired phone's text is being answered, the connector starts a typing indicator through
-`POST /api/v1/shared-messages/typing`, refreshes it every six seconds after confirmed updates,
-and stops it on completion, failure or shutdown. Updates expire after one minute. A failed or
-unconfirmed update is not retried; message journaling and reply delivery continue normally.
-The Chert control plane must support this Shared-line endpoint and the line's provider must
-support typing in an existing direct iMessage chat. An API acknowledgement is not proof that
-the recipient saw the dots; verify that with a real text after release.
-
 ## Call voice and clock handling
 
 Choose Automatic, Coral, Ash or Alloy during Nomi selection or under **Manage > Call voice** on the status page.

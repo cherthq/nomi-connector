@@ -32,7 +32,6 @@ interface Fakes {
   inbound: Array<Record<string, unknown>>;
   sent: Array<{ recipient: string; text: string; key: string }>;
   nomiAsked: string[];
-  typing: string[];
   activated: Array<Record<string, unknown>>;
   logins: number;
 }
@@ -42,7 +41,7 @@ const readBody = (req: IncomingMessage) => new Promise<string>(resolve => { let 
 const listen = (server: Server) => new Promise<string>(resolve => server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${(server.address() as AddressInfo).port}`)));
 
 async function startFakes(): Promise<Fakes & { chertOrigin: string; nomiOrigin: string }> {
-  const fakes = { inbound: [], sent: [], typing: [], nomiAsked: [], activated: [], logins: 0 } as unknown as Fakes;
+  const fakes = { inbound: [], sent: [], nomiAsked: [], activated: [], logins: 0 } as unknown as Fakes;
   let chertOrigin = '';
   fakes.chert = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://x');
@@ -71,12 +70,6 @@ async function startFakes(): Promise<Fakes & { chertOrigin: string; nomiOrigin: 
       if (input.action === 'enroll') return data({ scope: SCOPE, state: 'standby', credentials: { connection: `ftc_${'c'.repeat(43)}`, recovery: `ftc_${'r'.repeat(43)}` } });
       fakes.activated.push(input);
       return data({});
-    }
-    if (url.pathname === '/api/v1/shared-messages/typing') {
-      const input = JSON.parse(body) as { line_id: string; recipient: string; state: string };
-      expect(input.line_id).toBe(LINE); expect(input.recipient).toBe(OWNER);
-      fakes.typing.push(input.state);
-      return data({ line_id: input.line_id, state: input.state, applied: true });
     }
     if (url.pathname === '/api/v1/shared-messages' && req.method === 'GET') return data({ items: [...fakes.inbound].reverse() });
     if (url.pathname === '/api/v1/shared-messages') {
@@ -220,7 +213,6 @@ describe('the whole connector, end to end', () => {
     expect(fakes.nomiAsked).toEqual(['I adopted a cat named Pepper']);
     const reply = fakes.sent.find(s => s.text.startsWith('Mia heard'))!;
     expect(reply.recipient).toBe(OWNER);
-    expect(fakes.typing).toEqual(['typing', 'stopped']);
     expect(reply.key).toMatch(/^nomi-reply-[0-9a-f-]{36}-text-1$/);
   }, 30_000);
 
