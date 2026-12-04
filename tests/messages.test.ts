@@ -22,7 +22,6 @@ function harness(options: {
   send?: (sent: Sent) => Promise<{ id: string; state: string }>;
   list?: () => Promise<SharedMessage[]>;
   random?: () => number;
-  typing?: (state: string) => Promise<void>;
 } = {}) {
   const store = new MemoryStore();
   const sealer = new Sealer(new Map([[1, randomBytes(32)]]));
@@ -33,15 +32,10 @@ function harness(options: {
   let list: SharedMessage[] = [];
   const sent: Sent[] = [];
   const asked: string[] = [];
-  const typing: string[] = [];
   const changed: string[] = [];
   const paired: string[] = [];
   let reads = 0;
   const control = {
-    async setSharedTyping(_key: string, _project: string, input: { lineId: string; recipient: string; state: string }) {
-      expect(input.lineId).toBe(LINE); expect(input.recipient).toBe(PHONE);
-      typing.push(input.state); await options.typing?.(input.state);
-    },
     async listSharedMessages() { reads += 1; return options.list ? options.list() : list; },
     async sendSharedMessage(_key: string, _project: string, input: { lineId: string; recipient: string; text: string }, key: string) {
       const entry = { recipient: input.recipient, text: input.text, key };
@@ -79,7 +73,7 @@ function harness(options: {
     id, line_id: LINE, direction: 'inbound', state: 'received', masked_recipient: '•••4567', text, created_at: new Date(atMs).toISOString(), ...extra,
   });
   return {
-    store, secrets, companions, deps, logs, sent, asked, changed, paired, readyBinding, inbound, typing,
+    store, secrets, companions, deps, logs, sent, asked, changed, paired, readyBinding, inbound,
     setList(items: SharedMessage[]) { list = items; },
     advance(ms: number) { now += ms; },
     get reads() { return reads; },
@@ -97,40 +91,6 @@ describe('iMessage loop', () => {
     expect(h.sent).toEqual([{ recipient: PHONE, text: 'reply to I adopted a cat named Pepper', key: `nomi-reply-${binding.id}-m1` }]);
     const row = await h.store.getInbound(binding.id, 'm1');
     expect(row).toMatchObject({ state: 'replied', textSealed: null, replySealed: null, replyChertId: 'out-1' });
-  });
-
-  it('shows typing while the Nomi answer is pending and clears it before delivery', async () => {
-    let release!: (text: string) => void;
-    let entered!: () => void;
-    const waiting = new Promise<void>(resolve => { entered = resolve; });
-    const h = harness({ chat: () => { entered(); return new Promise<string>(resolve => { release = resolve; }); } });
-    const binding = await h.readyBinding();
-    h.setList([h.inbound('m1', 'hello', T0)]);
-    const poll = new MessageLoop(h.deps, binding).pollOnce();
-    await waiting;
-    expect(h.typing).toEqual(['typing']); expect(h.sent).toHaveLength(0);
-    release('hello back'); await poll;
-    expect(h.typing).toEqual(['typing', 'stopped']); expect(h.sent).toHaveLength(1);
-  });
-
-  it('typing failure cannot fail, repeat or suppress a Nomi reply', async () => {
-    const h = harness({ typing: async () => { throw new Error('unavailable'); } });
-    const binding = await h.readyBinding();
-    h.setList([h.inbound('m1', 'hello', T0)]);
-    const loop = new MessageLoop(h.deps, binding);
-    await loop.pollOnce(); await loop.pollOnce();
-    expect(h.asked).toEqual(['hello']); expect(h.sent).toHaveLength(1);
-    expect(h.typing).toEqual(['typing', 'stopped']);
-  });
-
-  it('clears typing when Nomi fails and does not type for an unpaired sender', async () => {
-    const h = harness({ chat: async () => { throw new NomiError('uncertain', undefined, undefined); } });
-    const binding = await h.readyBinding();
-    h.setList([h.inbound('m1', 'hello', T0, { masked_recipient: '•••9999' })]);
-    const loop = new MessageLoop(h.deps, binding);
-    await loop.pollOnce(); expect(h.typing).toEqual([]);
-    h.setList([h.inbound('m2', 'hello', T0)]);
-    await loop.pollOnce(); expect(h.typing).toEqual(['typing', 'stopped']);
   });
 
   it('journals a phone confirmation code as skipped and never passes it to Nomi', async () => {

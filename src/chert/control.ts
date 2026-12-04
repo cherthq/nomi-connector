@@ -264,17 +264,7 @@ export class ChertControl {
     return data.data;
   }
 
-  /** Cosmetic only: an unconfirmed typing update must never be retried as a message. */
-  async setSharedTyping(apiKey: string, project: string, input: { lineId: string; recipient: string; state: 'typing' | 'stopped' }): Promise<void> {
-    const data = z.object({ line_id: z.literal(input.lineId), state: z.literal(input.state), applied: z.literal(true) })
-      .safeParse(await this.request('POST', '/api/v1/shared-messages/typing', {
-        token: apiKey, project, timeoutMs: 5_000,
-        body: { line_id: input.lineId, recipient: input.recipient, state: input.state },
-      }));
-    if (!data.success) throw new ChertError('invalid', 200, 'typing_unconfirmed');
-  }
-
-  private async request(method: 'GET' | 'POST', path: string, options: { token?: string; project?: string; body?: unknown; idempotencyKey?: string; timeoutMs?: number }): Promise<unknown> {
+  private async request(method: 'GET' | 'POST', path: string, options: { token?: string; project?: string; body?: unknown; idempotencyKey?: string }): Promise<unknown> {
     const headers: Record<string, string> = { accept: 'application/json' };
     if (options.token) headers.authorization = `Bearer ${options.token}`;
     if (options.project) headers['x-chert-project-id'] = options.project;
@@ -283,7 +273,7 @@ export class ChertControl {
     let response: Response;
     try {
       response = await this.fetchImpl(new URL(path, this.origin), {
-        method, headers, redirect: 'error', signal: AbortSignal.timeout(options.timeoutMs ?? 15_000),
+        method, headers, redirect: 'error', signal: AbortSignal.timeout(15_000),
         ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
       });
     } catch {

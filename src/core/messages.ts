@@ -1,4 +1,3 @@
-import { TypingIndicator } from './typing.js';
 import { CHERT_MAX_TEXT, ChertError, last4, type ChertControl, type SharedMessage } from '../chert/control.js';
 import type { Logger } from '../log.js';
 import { NomiError, type NomiClient } from '../nomi/client.js';
@@ -131,7 +130,6 @@ function cutPoint(text: string, limit: number): number {
 }
 
 export class MessageLoop {
-  private typing: TypingIndicator | undefined;
   private polling = false;
   private draining = false;
   private wake: ReturnType<typeof setTimeout> | undefined;
@@ -177,7 +175,6 @@ export class MessageLoop {
 
   stop(): void {
     this.stopped = true;
-    void this.typing?.stop().catch(() => this.deps.log.warn('typing_failed', { binding_id: this.binding.id }));
     clearTimeout(this.wake);
     clearTimeout(this.pollTimer);
     this.unsubscribe();
@@ -378,7 +375,6 @@ export class MessageLoop {
     const pending = await store.transitionInbound(binding.id, message.chertMessageId, ['queued'],
       { state: 'nomi_pending', attempts: message.attempts + 1, notBefore: null });
     if (!pending) return true; // another writer moved it
-    const typing = await this.startTyping(binding);
     const started = this.now();
     try {
       const result = await nomi.client.chat(nomi.nomiId, text);
@@ -391,26 +387,6 @@ export class MessageLoop {
     } catch (error) {
       if (!(error instanceof NomiError)) throw error;
       return this.onNomiFailure(binding, message, pending.attempts, error, nomi.nomiName);
-    } finally {
-      await typing?.stop();
-      if (this.typing === typing) this.typing = undefined;
-    }
-  }
-
-  private async startTyping(binding: Binding): Promise<TypingIndicator | undefined> {
-    try {
-      const apiKey = await this.deps.secrets.get(binding.id, 'chert_api_key');
-      const phone = await this.deps.secrets.get(binding.id, 'owner_phone');
-      if (this.stopped || !apiKey || !phone || !binding.chertProjectId || !binding.chertLineId) return undefined;
-      const project = binding.chertProjectId, lineId = binding.chertLineId;
-      this.typing = new TypingIndicator(
-        state => this.deps.control.setSharedTyping(apiKey, project, { lineId, recipient: phone, state }),
-        () => this.deps.log.warn('typing_failed', { binding_id: binding.id }),
-      );
-      return this.typing;
-    } catch {
-      this.deps.log.warn('typing_failed', { binding_id: binding.id });
-      return undefined;
     }
   }
 
