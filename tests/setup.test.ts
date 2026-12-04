@@ -857,3 +857,23 @@ describe('owner notices', () => {
     expect(h.chert.find('POST', '/api/v1/shared-messages')).toHaveLength(0);
   });
 });
+
+describe('call voice selection', () => {
+  it('saves an allowed voice, preserves Automatic by default and refuses unknown voices', async () => {
+    const h = harness(); const session = await atPhone(h);
+    expect((await h.store.getBinding(session.bindingId))!.voiceChoice).toBeNull();
+    await h.setup.chooseVoice(session, 'ash');
+    expect((await h.setup.view(session)).voiceChoice).toBe('ash');
+    await expect(h.setup.chooseVoice(session, 'invented')).rejects.toMatchObject({ code: 'voice_invalid' });
+    expect((await h.store.getBinding(session.bindingId))!.voiceChoice).toBe('ash');
+    await h.setup.chooseVoice(session, 'automatic');
+    expect((await h.store.getBinding(session.bindingId))!.voiceChoice).toBeNull();
+  });
+  it('requires the paired phone proof to change voice after signing in again', async () => {
+    const h = harness(); const session = await ready(h);
+    const again = await signedInAgain(h);
+    await expect(h.setup.chooseVoice(again, 'alloy')).rejects.toBeInstanceOf(SetupError);
+    await h.setup.chooseVoice(session, 'alloy');
+    expect((await h.store.getBinding(session.bindingId))!.voiceChoice).toBe('alloy');
+  });
+});

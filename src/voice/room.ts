@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { AccessToken, RoomServiceClient, ServerError } from 'livekit-server-sdk';
 
 /**
@@ -19,7 +19,7 @@ export interface CallRooms {
   /** The `wss://` address of the LiveKit project the rooms live on. */
   readonly livekitUrl: string;
   /** Creates the call's room and returns its name. */
-  createRoom(callId: string, resourceExpiresAt: number): Promise<string>;
+  createRoom(callId: string, resourceExpiresAt: number, serverNow?: () => number): Promise<string>;
   /** A token for the connector's agent: join, publish and subscribe in that room only. */
   agentGrant(room: string, resourceExpiresAt: number): Promise<RoomGrant>;
   /** A token for the line's bridge (`chert-bridge-<call_id>`): join, publish and subscribe, no data. */
@@ -40,21 +40,28 @@ export interface LiveKitProject { url: string; apiKey: string; apiSecret: string
 
 export class LiveKitRooms implements CallRooms {
   private readonly service: RoomServiceClient;
+  private readonly callServices = new Map<string, { service: RoomServiceClient; now: () => number }>();
 
   constructor(private readonly project: LiveKitProject, private readonly now: () => number = Date.now) {
-    // Room creation takes one to two seconds on LiveKit Cloud; the limit must leave room for that and no more, because
-    // the whole answer has to fit in Chert's decision window.
-    this.service = new RoomServiceClient(project.url, project.apiKey, project.apiSecret, { failover: false, requestTimeout: 4 });
+    this.service = this.client(now);
+  }
+
+  private client(now: () => number): RoomServiceClient {
+    return new RoomServiceClient(this.project.url, this.project.apiKey, this.project.apiSecret, {
+      failover: false, requestTimeout: 4,
+      tokenProvider: async grants => signRoomToken(this.project, grants, now(), now() + 60_000),
+    });
   }
 
   get livekitUrl(): string {
     return this.project.url.replace(/\/+$/, '');
   }
 
-  async createRoom(callId: string, resourceExpiresAt: number): Promise<string> {
+  async createRoom(callId: string, resourceExpiresAt: number, serverNow: () => number = this.now): Promise<string> {
     const name = roomNameFor(callId);
-    const untilExpiry = Math.ceil((resourceExpiresAt - this.now()) / 1000);
-    await this.service.createRoom({
+    const service = this.client(serverNow);
+    const untilExpiry = Math.ceil((resourceExpiresAt - serverNow()) / 1000);
+    await service.createRoom({
       name,
       // The agent, the bridge, and one spare so a rejoining bridge is not refused while its old session times out.
       maxParticipants: 3,
@@ -62,6 +69,7 @@ export class LiveKitRooms implements CallRooms {
       emptyTimeout: Math.max(10, Math.min(untilExpiry, MAX_TOKEN_MS / 1000)),
       departureTimeout: 5,
     });
+    this.callServices.set(name, { service, now: serverNow });
     return name;
   }
 
@@ -75,14 +83,17 @@ export class LiveKitRooms implements CallRooms {
 
   async deleteRoom(room: string): Promise<void> {
     try {
-      await this.service.deleteRoom(room);
+      await (this.callServices.get(room)?.service ?? this.service).deleteRoom(room);
     } catch (error) {
       if (!(error instanceof ServerError && error.status === 404)) throw error;
+    } finally {
+      this.callServices.delete(room);
     }
   }
 
   private async grant(room: string, identity: string, resourceExpiresAt: number, agent: boolean): Promise<RoomGrant> {
-    const ttl = Math.floor((Math.min(resourceExpiresAt, this.now() + MAX_TOKEN_MS) - this.now()) / 1000);
+    const now = (this.callServices.get(room)?.now ?? this.now)();
+    const ttl = Math.floor((Math.min(resourceExpiresAt, now + MAX_TOKEN_MS) - now) / 1000);
     if (ttl < 1) throw new Error('call resources have expired');
     const token = new AccessToken(this.project.apiKey, this.project.apiSecret, { identity, ttl });
     token.addGrant({
@@ -90,7 +101,8 @@ export class LiveKitRooms implements CallRooms {
       // The bridge needs no data channel. The agent sets its own state attribute, as LiveKit agents do.
       canPublishData: false, canUpdateOwnMetadata: agent,
     });
-    const jwt = await token.toJwt();
+    const { identity: _identity, ...claims } = JSON.parse(token.toClaimsJson()) as Record<string, unknown>;
+    const jwt = signRoomToken(this.project, claims, now, Math.min(resourceExpiresAt, now + MAX_TOKEN_MS), identity);
     return { identity, token: jwt, expiresAt: expiryOf(jwt) };
   }
 }
@@ -100,4 +112,16 @@ export function expiryOf(jwt: string): number {
   const claims = JSON.parse(Buffer.from(jwt.split('.')[1] ?? '', 'base64url').toString()) as { exp?: unknown };
   if (typeof claims.exp !== 'number') throw new Error('token has no expiry');
   return claims.exp * 1000;
+}
+
+/** Sign the SDK's grants using server-anchored absolute times, including service-operation tokens. */
+export function signRoomToken(project: LiveKitProject, claims: object, now: number, expiresAt: number, identity?: string): string {
+  // One second of tolerance for the relay transit estimate. Expiry never exceeds the resource deadline or two hours.
+  const nbf = Math.floor(now / 1000) - 1;
+  const exp = Math.min(Math.floor(expiresAt / 1000), nbf + MAX_TOKEN_MS / 1000);
+  if (!Number.isFinite(nbf) || !Number.isFinite(exp) || exp <= Math.floor(now / 1000)) throw new Error('call resources have expired');
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const payload = Buffer.from(JSON.stringify({ ...claims, iss: project.apiKey, ...(identity ? { sub: identity } : {}), nbf, exp })).toString('base64url');
+  const unsigned = `${header}.${payload}`;
+  return `${unsigned}.${createHmac('sha256', project.apiSecret).update(unsigned).digest('base64url')}`;
 }

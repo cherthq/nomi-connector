@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { LiveKitRooms, MAX_TOKEN_MS, expiryOf, roomNameFor } from '../src/voice/room.js';
+import { describe, expect, it, vi } from 'vitest';
+import { LiveKitRooms, MAX_TOKEN_MS, signRoomToken, expiryOf, roomNameFor } from '../src/voice/room.js';
 
 const project = { url: 'wss://project.livekit.example', apiKey: 'APItestkey', apiSecret: 'a-test-secret-that-is-long-enough-1234567890' };
 
@@ -43,4 +43,19 @@ describe('call rooms', () => {
     expect(c.exp - c.nbf).toBeLessThanOrEqual(7200);
     await expect(rooms.bridgeGrant('nomi-call', 'c', now - 1000)).rejects.toThrow();
   });
+});
+
+it('signs join and service tokens on the supplied server clock even when the host is a day ahead', async () => {
+  const server = Date.now();
+  const spy = vi.spyOn(Date, 'now').mockReturnValue(server + 86_400_000);
+  try {
+    const rooms = new LiveKitRooms(project, () => server);
+    const join = claims((await rooms.agentGrant('clock-test', server + 60_000)).token);
+    const service = claims(signRoomToken(project, { video: { roomCreate: true } }, server, server + 60_000));
+    for (const token of [join, service]) {
+      expect(token.nbf * 1000).toBeLessThanOrEqual(server);
+      expect(token.exp * 1000).toBeGreaterThan(server);
+      expect(token.exp * 1000).toBeLessThanOrEqual(server + 60_000);
+    }
+  } finally { spy.mockRestore(); }
 });

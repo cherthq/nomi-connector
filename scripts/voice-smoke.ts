@@ -28,6 +28,7 @@ import {
   type RemoteParticipant, type RemoteTrack,
 } from '@livekit/rtc-node';
 import type { Logger } from '../src/log.js';
+import { Budget } from '../src/chert/protocol.js';
 import { LiveKitRooms } from '../src/voice/room.js';
 import { LiveKitVoice } from '../src/voice/session.js';
 import { ENDING_SOON } from '../src/voice/speech.js';
@@ -138,7 +139,12 @@ async function speak(source: AudioSource, clip: Int16Array): Promise<number> {
 async function main(): Promise<boolean> {
   if (!livekit.url || !livekit.apiKey || !livekit.apiSecret || !openaiKey) throw new Error('missing LiveKit or OpenAI settings');
   const clip = await callerClip();
-  const rooms = new LiveKitRooms(livekit);
+  const skew = Number(process.env.VOICE_SMOKE_HOST_SKEW_MS ?? 0);
+  const hostClock = { wall: () => Date.now() + skew, mono: () => performance.now() };
+  const server = Date.now();
+  const budget = new Budget(hostClock, { created_at: server, sent_at: server, remaining_ms: 5000, deadline_at: server + 5000, prepare_deadline_at: server + 4000, resource_expires_at: server + 300_000 });
+  const rooms = new LiveKitRooms(livekit, hostClock.wall);
+  results.host_clock_skew_ms = skew;
   const callId = randomUUID();
   const resourceExpiresAt = Date.now() + 5 * 60_000;
   const transcripts: string[] = [];
@@ -151,17 +157,17 @@ async function main(): Promise<boolean> {
   results.vad_load_ms = Math.round(performance.now() - t);
 
   t = performance.now();
-  const room = await rooms.createRoom(callId, resourceExpiresAt);
+  const room = await rooms.createRoom(callId, resourceExpiresAt, () => budget.serverNow());
   results.room_create_ms = Math.round(performance.now() - t);
   const caller = new Room();
   let call: ReturnType<LiveKitVoice['start']> | undefined;
   try {
     t = performance.now();
     const [agent, bridge] = await Promise.all([rooms.agentGrant(room, resourceExpiresAt), rooms.bridgeGrant(room, callId, resourceExpiresAt)]);
-    results.voice = voice.voiceFor(gender);
+    results.voice = voice.voiceFor(gender, process.env.VOICE_SMOKE_CHOICE);
     call = voice.start({
       callId, livekitUrl: rooms.livekitUrl, agentToken: agent.token, bridgeIdentity: bridge.identity, greeting: 'Hi, this is Ava on the Chert line. Go ahead.',
-      companionGender: gender,
+      companionGender: gender, voiceChoice: process.env.VOICE_SMOKE_CHOICE,
       reply: async text => {
         transcripts.push(text);
         turn += 1;

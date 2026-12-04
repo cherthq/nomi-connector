@@ -20,7 +20,7 @@ export class MemoryStore implements Store {
     const now = new Date();
     const binding: Binding = {
       id: randomUUID(), state: 'setup', reason: null, chertProjectId: null, chertLineId: null, lineNumber: null, ownerLast4: null,
-      nomiId: null, nomiName: null, chertLoginExpiresAt: null, connectorBindingId: null, connectorScope: null, messagesSince: null,
+      nomiId: null, nomiName: null, voiceChoice: null, chertLoginExpiresAt: null, connectorBindingId: null, connectorScope: null, messagesSince: null,
       createdAt: now, updatedAt: now,
     };
     this.bindings.set(binding.id, binding);

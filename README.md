@@ -159,3 +159,24 @@ request.
 
 - [Nomi API](https://api.nomi.ai/docs/)
 - [Chert documentation](https://docs.trychert.com)
+
+## Call voice and clock handling
+
+Choose Automatic, Coral, Ash or Alloy during Nomi selection or under **Manage > Call voice** on the status page.
+Preview buttons play fixed OpenAI-generated samples; they never send a conversation or API key to the browser.
+Automatic preserves the existing gender/default voice. A saved choice applies to the next call's greeting, cues
+and replies; it never changes a call already in progress. A new browser sign-in must prove the paired phone before
+changing the voice. These are connector voices, not Nomi's in-app voice.
+
+Migration 6 adds a nullable voice choice with Automatic as the backwards-compatible default. Older binaries ignore
+the new column, so rollback can leave it in place. No Mac installation or configuration change is required.
+
+Call admission consumes Chert's server-issued remaining time using a monotonic clock, reserving 250 ms for relay
+transit. Host wall-clock skew and clock jumps no longer shorten that preparation window. Resource-expiry timers and
+LiveKit participant/service tokens use the same server-time anchor. Chert's database remains the final authority:
+a delayed offer can cause a local preparation attempt, but cannot extend the server deadline or authorize a late
+acceptance. Failed or cancelled preparation follows the existing room cleanup path. This protects call handling;
+it does not change the host's system clock or external provider clocks.
+
+The live voice smoke can exercise a chosen voice and simulated host skew with `VOICE_SMOKE_CHOICE=ash` and
+`VOICE_SMOKE_HOST_SKEW_MS=86400000`. It uses real OpenAI and LiveKit services with synthetic words, not a Nomi chat.

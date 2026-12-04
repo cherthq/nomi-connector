@@ -112,7 +112,7 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
     await next();
     const headers = c.res.headers;
     headers.set('Content-Security-Policy', [
-      "default-src 'none'", `script-src 'nonce-${nonce}'`, `style-src 'nonce-${nonce}'`, "img-src 'self'", "connect-src 'self'",
+      "default-src 'none'", `script-src 'nonce-${nonce}'`, `style-src 'nonce-${nonce}'`, "img-src 'self'", "connect-src 'self'", "media-src 'self'",
       "form-action 'self'", "base-uri 'none'", "frame-ancestors 'none'",
     ].join('; '));
     headers.set('X-Frame-Options', 'DENY');
@@ -146,9 +146,7 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
   });
 
   /** The pages' own files, such as the Chert logo. Each URL carries a digest of the bytes, so a year of caching is safe. */
-  app.get('/assets/:name', c => {
-    const asset = ASSETS.get(c.req.path);
-    if (!asset) return c.notFound();
+  for (const [path, asset] of ASSETS) app.get(path, c => {
     return c.body(asset.bytes, 200, { 'Content-Type': asset.contentType, 'Cache-Control': ASSET_CACHE });
   });
 
@@ -243,7 +241,8 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
   step('/setup/trial-line', async session => { await setup.startTrial(session); });
   step('/setup/chert-key', async (session, form) => { await setup.setChertApiKey(session, form.key ?? ''); });
   step('/setup/nomi-key', async (session, form) => { await setup.setNomiKey(session, form.key ?? ''); });
-  step('/setup/nomi', async (session, form) => { await setup.chooseNomi(session, form.nomiId ?? ''); });
+  step('/setup/nomi', async (session, form) => { await setup.chooseNomi(session, form.nomiId ?? '', form.voiceChoice); });
+  step('/setup/voice', async (session, form) => { await setup.chooseVoice(session, form.voiceChoice ?? ''); });
   step('/setup/phone', async (session, form) => pairingAnswer(await setup.setPhone(session, form.phone ?? '')));
   step('/setup/pair-code', async session => pairingAnswer(await setup.newPairingCode(session)));
   step('/setup/confirm-code', async session => pairingAnswer(await setup.newConfirmCode(session)));

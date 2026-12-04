@@ -36,6 +36,8 @@ export interface Binding {
   ownerLast4: string | null;
   nomiId: string | null;
   nomiName: string | null;
+  /** Null preserves Automatic. An explicit stock voice applies from the next call. */
+  voiceChoice: string | null;
   /** When the Chert sign-in credential runs out. */
   chertLoginExpiresAt: Date | null;
   /** The connector binding that holds the line for calls, and its scope as Chert returned it. */
