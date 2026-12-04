@@ -167,13 +167,29 @@ request.
 
 ## Typing indicators
 
-While a paired phone's text is being answered, the connector starts a typing indicator through
-`POST /api/v1/shared-messages/typing`, refreshes it every six seconds after confirmed updates,
-and stops it on completion, failure or shutdown. Updates expire after one minute. A failed or
-unconfirmed update is not retried; message journaling and reply delivery continue normally.
-The Chert control plane must support this Shared-line endpoint and the line's provider must
-support typing in an existing direct iMessage chat. An API acknowledgement is not proof that
-the recipient saw the dots; verify that with a real text after release.
+Typing uses Chert's existing [chat typing API](https://docs.trychert.com/api/chats/typing),
+`POST /api/v1/chats/{id}/typing`, with `state: "typing"` while Nomi answers and `state: "stopped"`
+on completion, failure or shutdown. It refreshes every six seconds and expires after one minute.
+Failures never interrupt text replies. No Chert platform changes are needed.
+
+This API uses a **messaging tenant signing secret**, separate from the `ftk_` project key used
+for Shared messages, and a canonical existing **chat ID** (not a phone, line or message ID).
+Shared-message polling does not expose this credential or chat ID. Typing stays off until an
+operator supplies them for a binding. Confirm that the existing chat belongs to the paired
+phone and is pinned to that binding's Chert line; never use a fleet-wide transport credential.
+
+On the connector host, pass a private JSON object through stdin to
+`node dist/src/configure-typing.js`. The object has `bindingId` and `settings`; settings contains
+`projectId`, `lineId`, `ownerPhone`, `chatId`, `signingSecret`, and optional `tenantSlug`.
+Use the messaging tenant slug when its account requires that header. Never put credentials in
+command arguments, commit them or paste them into a public issue. The command checks the
+binding's project, line and paired phone, verifies the API with a `stopped` update, then seals
+the settings in the connector database. It sends no text. Changes apply on the next text;
+no restart is needed. To disable, pass the binding ID with `settings: null`.
+
+The client accepts both the documented response including `status: "sent"` and the deployed
+response containing just `chat_id` and `state`, at the JSON root. It does not treat an HTTP
+acknowledgement as proof the recipient saw dots. Verify that with a real text after configuration.
 
 ## Call voice and clock handling
 

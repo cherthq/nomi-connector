@@ -1,0 +1,31 @@
+import { randomBytes } from 'node:crypto';
+import { expect, it, vi } from 'vitest';
+import { ChertTyping } from '../src/chert/typing.js';
+import { configureTyping } from '../src/core/typing-settings.js';
+import { Secrets } from '../src/core/secrets.js';
+import { Sealer } from '../src/seal.js';
+import { MemoryStore } from '../src/store/memory.js';
+
+it('verifies before sealing, rejects wrong binding scope, and can remove settings', async () => {
+  const store = new MemoryStore();
+  const secrets = new Secrets(store, new Sealer(new Map([[1, randomBytes(32)]])));
+  const binding = await store.createBinding();
+  const id = '11111111-1111-4111-8111-111111111111';
+  const settings = { projectId: id, lineId: id, chatId: id, ownerPhone: '+15550001111', signingSecret: 'private-messaging-secret' };
+  await store.updateBinding(binding.id, { state: 'ready', chertProjectId: id, chertLineId: id });
+  await secrets.set(binding.id, 'owner_phone', settings.ownerPhone);
+  const send = vi.fn(async () => Response.json({ chat_id: id, state: 'stopped' }));
+  const client = new ChertTyping(undefined, send as typeof fetch);
+  const input = { bindingId: binding.id, settings };
+  await expect(configureTyping({ ...input, settings: { ...settings, ownerPhone: '+15559999999' } }, store, secrets, client)).rejects.toThrow('typing_scope_mismatch');
+  expect(send).not.toHaveBeenCalled();
+  send.mockResolvedValueOnce(Response.json({ error: { code: 2001 } }, { status: 404 }));
+  await expect(configureTyping(input, store, secrets, client)).rejects.toThrow('typing_refused');
+  expect(await secrets.get(binding.id, 'chert_typing')).toBeUndefined();
+  await configureTyping(input, store, secrets, client);
+  expect(JSON.parse((await secrets.get(binding.id, 'chert_typing'))!)).toEqual(settings);
+  expect(await store.getSecret(binding.id, 'chert_typing')).not.toContain(settings.signingSecret);
+  await configureTyping({ bindingId: binding.id, settings: null }, store, secrets, client);
+  expect(await secrets.get(binding.id, 'chert_typing')).toBeUndefined();
+  expect(send).toHaveBeenCalledTimes(2);
+});

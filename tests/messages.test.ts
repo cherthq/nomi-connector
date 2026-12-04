@@ -1,3 +1,4 @@
+import type { ChertTyping } from '../src/chert/typing.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { randomBytes } from 'node:crypto';
 import { CHERT_MAX_TEXT, ChertError, type ChertControl, type SharedMessage } from '../src/chert/control.js';
@@ -38,10 +39,6 @@ function harness(options: {
   const paired: string[] = [];
   let reads = 0;
   const control = {
-    async setSharedTyping(_key: string, _project: string, input: { lineId: string; recipient: string; state: string }) {
-      expect(input.lineId).toBe(LINE); expect(input.recipient).toBe(PHONE);
-      typing.push(input.state); await options.typing?.(input.state);
-    },
     async listSharedMessages() { reads += 1; return options.list ? options.list() : list; },
     async sendSharedMessage(_key: string, _project: string, input: { lineId: string; recipient: string; text: string }, key: string) {
       const entry = { recipient: input.recipient, text: input.text, key };
@@ -58,6 +55,10 @@ function harness(options: {
     },
   } as unknown as NomiClient;
   const deps: MessageLoopDeps = {
+    typingClient: { async set(input, state) {
+      expect(input.chatId).toBe(PROJECT); expect(input.signingSecret).toBe('messaging-secret');
+      typing.push(state); await options.typing?.(state);
+    } } as ChertTyping,
     store, secrets, control, companions, log: createLogger(line => logs.push(line)),
     nomiFor: async () => ({ client: nomi, nomiId: 'nomi-1', nomiName: 'Mia' }),
     tryPair: async (_id, message) => { paired.push(message.text ?? ''); return message.text === 'PAIR42'; },
@@ -70,6 +71,7 @@ function harness(options: {
     const binding = await store.createBinding();
     await secrets.set(binding.id, 'chert_api_key', 'ftk_' + 'a'.repeat(64));
     await secrets.set(binding.id, 'owner_phone', PHONE);
+    await secrets.set(binding.id, 'chert_typing', JSON.stringify({ projectId: PROJECT, lineId: LINE, ownerPhone: PHONE, chatId: PROJECT, signingSecret: 'messaging-secret' }));
     return store.updateBinding(binding.id, {
       state, chertProjectId: PROJECT, chertLineId: LINE, ownerLast4: '4567', nomiId: 'nomi-1', nomiName: 'Mia',
       messagesSince: new Date(T0 - 60_000),
@@ -97,6 +99,19 @@ describe('iMessage loop', () => {
     expect(h.sent).toEqual([{ recipient: PHONE, text: 'reply to I adopted a cat named Pepper', key: `nomi-reply-${binding.id}-m1` }]);
     const row = await h.store.getInbound(binding.id, 'm1');
     expect(row).toMatchObject({ state: 'replied', textSealed: null, replySealed: null, replyChertId: 'out-1' });
+  });
+
+  it('continues replying without typing configuration or when its scope changed', async () => {
+    for (const mismatch of ['missing', 'projectId', 'lineId', 'ownerPhone']) {
+      const h = harness();
+      const binding = await h.readyBinding();
+      const settings = JSON.parse((await h.secrets.get(binding.id, 'chert_typing'))!);
+      if (mismatch !== 'missing') settings[mismatch] = mismatch === 'ownerPhone' ? '+15559999999' : '99999999-9999-4999-8999-999999999999';
+      await h.secrets.set(binding.id, 'chert_typing', mismatch === 'missing' ? null : JSON.stringify(settings));
+      h.setList([h.inbound('m1', 'Hello', T0)]);
+      await new MessageLoop(h.deps, binding).pollOnce();
+      expect(h.typing).toEqual([]); expect(h.sent).toHaveLength(1); expect(h.asked).toHaveLength(1);
+    }
   });
 
   it('shows typing while the Nomi answer is pending and clears it before delivery', async () => {

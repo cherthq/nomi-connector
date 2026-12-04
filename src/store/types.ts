@@ -20,6 +20,7 @@ export type SecretName =
   | 'nomi_api_key'      // the person's Nomi API key
   | 'chert_login'       // the ftu_ command-line credential from Chert's browser sign-in (30 days)
   | 'chert_api_key'     // the ftk_ project API key (shared messages)
+  | 'chert_typing'     // optional messaging credential and chat mapping, sealed together
   | 'owner_phone'       // the verified owner phone, E.164
   | 'connector_connection' // the ftc_ connection credential of the connector binding
   | 'connector_recovery';  // the ftc_ recovery credential of the connector binding

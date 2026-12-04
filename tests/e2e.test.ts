@@ -1,3 +1,5 @@
+import { Secrets } from '../src/core/secrets.js';
+import { Sealer } from '../src/seal.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -58,6 +60,13 @@ async function startFakes(): Promise<Fakes & { chertOrigin: string; nomiOrigin: 
       if (fakes.logins === 1) { res.writeHead(202); return res.end(); }
       return data({ status: 'approved', access_token: `ftu_${'u'.repeat(43)}`, project: { id: PROJECT, name: 'Pilot' }, expires_in: 2_592_000 });
     }
+    if (url.pathname === `/api/v1/chats/${PROJECT}/typing`) {
+      expect(auth).toBe('Bearer messaging-secret');
+      expect(req.headers['x-chert-project-id']).toBeUndefined();
+      const input = JSON.parse(body) as { state: string };
+      fakes.typing.push(input.state);
+      return json(res, 200, { chat_id: PROJECT, state: input.state });
+    }
     if (!auth.startsWith('Bearer ft')) return json(res, 401, { error: { code: 'unauthorized' } });
     if (url.pathname === '/api/v1/cli/whoami') return data({ role: 'owner', project: { id: PROJECT, name: 'Pilot' } });
     if (url.pathname === '/api/v1/allowance') return data({ shared: true, plan: 'trial', minutes_left: 10, trial_minutes_left: 10 });
@@ -71,12 +80,6 @@ async function startFakes(): Promise<Fakes & { chertOrigin: string; nomiOrigin: 
       if (input.action === 'enroll') return data({ scope: SCOPE, state: 'standby', credentials: { connection: `ftc_${'c'.repeat(43)}`, recovery: `ftc_${'r'.repeat(43)}` } });
       fakes.activated.push(input);
       return data({});
-    }
-    if (url.pathname === '/api/v1/shared-messages/typing') {
-      const input = JSON.parse(body) as { line_id: string; recipient: string; state: string };
-      expect(input.line_id).toBe(LINE); expect(input.recipient).toBe(OWNER);
-      fakes.typing.push(input.state);
-      return data({ line_id: input.line_id, state: input.state, applied: true });
     }
     if (url.pathname === '/api/v1/shared-messages' && req.method === 'GET') return data({ items: [...fakes.inbound].reverse() });
     if (url.pathname === '/api/v1/shared-messages') {
@@ -152,6 +155,7 @@ describe('the whole connector, end to end', () => {
   const logs: string[] = [];
   let cookie = '';
   let origin = '';
+  let secrets: Secrets;
 
   beforeAll(async () => {
     fakes = await startFakes();
@@ -161,10 +165,11 @@ describe('the whole connector, end to end', () => {
     origin = `http://127.0.0.1:${port}`;
     const config = loadConfig({
       CONNECTOR_SEAL_KEY: randomBytes(32).toString('base64'), PUBLIC_ORIGIN: origin, CHERT_ORIGIN: fakes.chertOrigin,
-      NOMI_ORIGIN: fakes.nomiOrigin, CHERT_RELAY_ORIGIN: fakes.relay.origin, POLL_INTERVAL_MS: '500',
+      CHERT_MESSAGING_ORIGIN: fakes.chertOrigin, NOMI_ORIGIN: fakes.nomiOrigin, CHERT_RELAY_ORIGIN: fakes.relay.origin, POLL_INTERVAL_MS: '500',
       LIVEKIT_URL: 'wss://livekit.example.test', LIVEKIT_API_KEY: 'k', LIVEKIT_API_SECRET: 's', OPENAI_API_KEY: 'o',
     });
     service = await startService(config, createLogger(line => logs.push(line)), { rooms, voice, port });
+    secrets = new Secrets(service.store, new Sealer(config.sealKeys, config.sessionKey));
   }, 30_000);
 
   afterAll(async () => {
@@ -214,6 +219,9 @@ describe('the whole connector, end to end', () => {
     expect(fakes.sent.map(s => s.text).join('\n')).toMatch(/Paired with Mia/);
     expect(fakes.activated[0]).toMatchObject({ action: 'activate', expected_binding_id: null, assignment_generation: 7 });
     expect(fakes.nomiAsked).toEqual([]);
+
+    const [pairedBinding] = await service.store.listBindings(['ready']);
+    await secrets.set(pairedBinding!.id, 'chert_typing', JSON.stringify({ projectId: PROJECT, lineId: LINE, ownerPhone: OWNER, chatId: PROJECT, signingSecret: 'messaging-secret' }));
 
     fakes.inbound.push({ id: 'text-1', line_id: LINE, direction: 'inbound', state: 'received', masked_recipient: '•••1111', text: 'I adopted a cat named Pepper', created_at: new Date(Date.now() + 1000).toISOString() });
     await eventually(() => fakes.sent.some(s => s.text === 'Mia heard: I adopted a cat named Pepper'), 8000, `text answered (sent ${JSON.stringify(fakes.sent.map(s => s.text.slice(0, 30)))}, asked ${fakes.nomiAsked.length})`);

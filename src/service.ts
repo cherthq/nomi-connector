@@ -1,3 +1,4 @@
+import { ChertTyping } from './chert/typing.js';
 import { serve } from '@hono/node-server';
 import type { AddressInfo } from 'node:net';
 import { ChertControl } from './chert/control.js';
@@ -58,6 +59,7 @@ export async function startService(config: Config, log: Logger, overrides: Servi
 
   const secrets = new Secrets(store, sealer);
   const control = new ChertControl(config.chertOrigin);
+  const typingClient = new ChertTyping(config.chertMessagingOrigin);
   const companions = new Companions();
   const nomiClient = (apiKey: string) => new NomiClient({ apiKey, origin: config.nomiOrigin });
   const nomiFor = async (binding: Pick<Binding, 'id' | 'nomiId' | 'nomiName'>): Promise<NomiHandle | undefined> => {
@@ -100,7 +102,7 @@ export async function startService(config: Config, log: Logger, overrides: Servi
   supervisor = new Supervisor({
     store, log, companions, pollIntervalMs: config.pollIntervalMs,
     messageLoop: binding => new MessageLoop({
-      store, secrets, control, companions, log, publicOrigin: config.publicOrigin, bindingChanged,
+      store, secrets, control, typingClient, companions, log, publicOrigin: config.publicOrigin, bindingChanged,
       nomiFor: b => nomiFor(b),
       tryPair: (id, message) => setup.tryPair(id, message),
       tryConfirm: (id, message) => setup.tryConfirm(id, message),

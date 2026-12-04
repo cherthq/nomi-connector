@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { TypingIndicator } from '../src/core/typing.js';
-import { ChertControl } from '../src/chert/control.js';
+import { ChertTyping } from '../src/chert/typing.js';
 afterEach(() => vi.useRealTimers());
 it('starts, refreshes while waiting, stops once, and never refreshes after completion', async () => {
   vi.useFakeTimers();
@@ -44,15 +44,24 @@ it('expires even if the request it accompanies never settles', async () => {
   await vi.advanceTimersByTimeAsync(120_000);
   expect(send).toHaveBeenCalledTimes(count);
 });
-it('uses the Shared typing route with exact acknowledgement and refuses success-shaped failures', async () => {
-  const input = { lineId: 'line', recipient: '+15550001111', state: 'typing' as const };
-  const send = vi.fn(async () => Response.json({ data: { line_id: 'line', state: 'typing', applied: true } }));
-  const client = new ChertControl('https://chert.example', send as typeof fetch);
-  await client.setSharedTyping('key', 'project', input);
+it('uses the documented chat route, messaging credential, and root response', async () => {
+  const chatId = '11111111-1111-4111-8111-111111111111';
+  const input = { chatId, signingSecret: 'messaging-secret', tenantSlug: 'workspace' };
+  const send = vi.fn(async () => Response.json({ chat_id: chatId, state: 'typing' }));
+  const client = new ChertTyping('https://console.chert.dev', send as typeof fetch);
+  await client.set(input, 'typing');
   const [url, init] = (send.mock.calls as unknown as [URL, RequestInit][])[0]!;
-  expect(url.pathname).toBe('/api/v1/shared-messages/typing');
-  expect(init.headers).toMatchObject({ authorization: 'Bearer key', 'x-chert-project-id': 'project' });
-  expect(JSON.parse(String(init.body))).toEqual({ line_id: 'line', recipient: input.recipient, state: 'typing' });
-  send.mockResolvedValueOnce(Response.json({ data: { line_id: 'another', state: 'typing', applied: true } }));
-  await expect(client.setSharedTyping('key', 'project', input)).rejects.toThrow();
+  expect(url.pathname).toBe(`/api/v1/chats/${chatId}/typing`);
+  expect(init.headers).toMatchObject({ authorization: 'Bearer messaging-secret', 'x-chert-tenant': 'workspace' });
+  expect(init.headers).not.toHaveProperty('x-chert-project-id');
+  expect(init.redirect).toBe('error');
+  expect(JSON.parse(String(init.body))).toEqual({ state: 'typing' });
+  send.mockResolvedValueOnce(Response.json({ status: 'sent', chat_id: chatId, state: 'stopped' }));
+  await client.set(input, 'stopped');
+  for (const body of [{ data: { chat_id: chatId, state: 'typing' } }, { chat_id: 'another', state: 'typing' }, { chat_id: chatId, state: 'stopped' }]) {
+    send.mockResolvedValueOnce(Response.json(body));
+    await expect(client.set(input, 'typing')).rejects.toThrow('typing_unconfirmed');
+  }
+  send.mockResolvedValueOnce(Response.json({ error: { code: 2001, message: 'sensitive upstream detail' } }, { status: 404 }));
+  await expect(client.set(input, 'typing')).rejects.toThrow('typing_refused');
 });

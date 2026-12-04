@@ -1,3 +1,4 @@
+import { typingSettingsSchema, type ChertTyping } from '../chert/typing.js';
 import { TypingIndicator } from './typing.js';
 import { CHERT_MAX_TEXT, ChertError, last4, type ChertControl, type SharedMessage } from '../chert/control.js';
 import type { Logger } from '../log.js';
@@ -28,6 +29,7 @@ export interface MessageLoopDeps {
   store: Store;
   secrets: Secrets;
   control: ChertControl;
+  typingClient?: ChertTyping;
   companions: Companions;
   log: Logger;
   /** The binding's Nomi, or undefined when its key or choice is missing. */
@@ -399,12 +401,16 @@ export class MessageLoop {
 
   private async startTyping(binding: Binding): Promise<TypingIndicator | undefined> {
     try {
-      const apiKey = await this.deps.secrets.get(binding.id, 'chert_api_key');
+      if (this.stopped || !this.deps.typingClient) return undefined;
+      const stored = await this.deps.secrets.get(binding.id, 'chert_typing');
+      if (!stored) return undefined;
+      const settings = typingSettingsSchema.parse(JSON.parse(stored));
       const phone = await this.deps.secrets.get(binding.id, 'owner_phone');
-      if (this.stopped || !apiKey || !phone || !binding.chertProjectId || !binding.chertLineId) return undefined;
-      const project = binding.chertProjectId, lineId = binding.chertLineId;
+      if (this.stopped || settings.projectId !== binding.chertProjectId || settings.lineId !== binding.chertLineId
+        || settings.ownerPhone !== phone) return undefined;
+      const client = this.deps.typingClient;
       this.typing = new TypingIndicator(
-        state => this.deps.control.setSharedTyping(apiKey, project, { lineId, recipient: phone, state }),
+        state => client.set(settings, state),
         () => this.deps.log.warn('typing_failed', { binding_id: binding.id }),
       );
       return this.typing;

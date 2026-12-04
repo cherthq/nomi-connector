@@ -264,16 +264,6 @@ export class ChertControl {
     return data.data;
   }
 
-  /** Cosmetic only: an unconfirmed typing update must never be retried as a message. */
-  async setSharedTyping(apiKey: string, project: string, input: { lineId: string; recipient: string; state: 'typing' | 'stopped' }): Promise<void> {
-    const data = z.object({ line_id: z.literal(input.lineId), state: z.literal(input.state), applied: z.literal(true) })
-      .safeParse(await this.request('POST', '/api/v1/shared-messages/typing', {
-        token: apiKey, project, timeoutMs: 5_000,
-        body: { line_id: input.lineId, recipient: input.recipient, state: input.state },
-      }));
-    if (!data.success) throw new ChertError('invalid', 200, 'typing_unconfirmed');
-  }
-
   private async request(method: 'GET' | 'POST', path: string, options: { token?: string; project?: string; body?: unknown; idempotencyKey?: string; timeoutMs?: number }): Promise<unknown> {
     const headers: Record<string, string> = { accept: 'application/json' };
     if (options.token) headers.authorization = `Bearer ${options.token}`;

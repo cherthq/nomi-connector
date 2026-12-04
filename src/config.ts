@@ -12,6 +12,7 @@ export interface Config {
   /** Signs setup cookies, form tokens and pairing digests when set; otherwise the lowest seal key version does. */
   sessionKey?: Buffer;
   chertOrigin: string;
+  chertMessagingOrigin?: string;
   relayOrigin: string;
   nomiOrigin: string;
   /** FaceTime Audio needs a LiveKit project and a speech provider. Without them the connector serves iMessage only. */
@@ -70,6 +71,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     databaseUrl: env.DATABASE_URL || undefined,
     sealKeys,
     sessionKey,
+    chertMessagingOrigin: origin.parse(env.CHERT_MESSAGING_ORIGIN ?? 'https://console.chert.dev'),
     chertOrigin: origin.parse(env.CHERT_ORIGIN ?? 'https://app.trychert.com'),
     relayOrigin: origin.parse(env.CHERT_RELAY_ORIGIN ?? 'https://connector-relay-production.up.railway.app'),
     nomiOrigin: origin.parse(env.NOMI_ORIGIN ?? 'https://api.nomi.ai'),
