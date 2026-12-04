@@ -1,3 +1,4 @@
+import type { AnalyticsInput, AnalyticsRow } from '../analytics.js';
 import pg from 'pg';
 import type {
   Binding, BindingPatch, BindingState, CallPatch, CallRecord, InboundMessage, InboundPatch, InboundState, InboundTally, SecretName, SetupSession,
@@ -107,6 +108,14 @@ const MIGRATIONS: { version: number; sql: string }[] = [
     sql: 'alter table setup_sessions add column if not exists phone_verified_at timestamptz',
   },
   { version: 6, sql: 'alter table bindings add column if not exists voice_choice text' },
+  { version: 7, sql: `
+    create table analytics_daily (
+      visitor_id uuid not null, day date not null, event text not null,
+      first_at timestamptz not null, last_at timestamptz not null, count integer not null default 1,
+      primary key (visitor_id, day, event)
+    );
+    create index analytics_daily_day on analytics_daily(day);
+  ` },
 ];
 
 const BINDING_COLUMNS: Record<keyof BindingPatch, string> = {
@@ -189,6 +198,19 @@ export class PostgresStore implements Store {
   constructor(connectionString: string, options: { onError?: (error: Error) => void } = {}) {
     this.pool = new pg.Pool({ connectionString, max: 8, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 10_000 });
     this.pool.on('error', error => options.onError?.(error));
+  }
+
+  async recordAnalytics(input: AnalyticsInput): Promise<void> {
+    await this.pool.query(`insert into analytics_daily (visitor_id,day,event,first_at,last_at) values ($1,$2,$3,$4,$4)
+      on conflict (visitor_id,day,event) do update set last_at=excluded.last_at,count=analytics_daily.count+1`,
+      [input.visitorId,input.at.toISOString().slice(0,10),input.event,input.at]);
+  }
+  async listAnalytics(since: Date, limit: number): Promise<AnalyticsRow[]> {
+    const { rows } = await this.pool.query('select visitor_id,event,day::text,first_at,last_at,count from analytics_daily where day >= $1 order by first_at limit $2', [since.toISOString().slice(0,10),limit]);
+    return rows.map(r => ({ visitorId:r.visitor_id,event:r.event,day:r.day,firstAt:new Date(r.first_at),lastAt:new Date(r.last_at),count:Number(r.count) }));
+  }
+  async pruneAnalytics(before: Date): Promise<void> {
+    await this.pool.query('delete from analytics_daily where day < $1', [before.toISOString().slice(0,10)]);
   }
 
   async migrate(): Promise<void> {

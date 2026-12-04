@@ -1,3 +1,4 @@
+import type { AnalyticsInput, AnalyticsRow } from '../analytics.js';
 /**
  * The connector's durable state. One binding ties one Chert project and line, one verified owner phone, and one Nomi.
  * Secrets and message bodies are stored sealed (see seal.ts); the store never sees a plain credential.
@@ -141,6 +142,9 @@ export type SetupSessionPatch = Partial<Pick<SetupSession,
   'deviceCodeSealed' | 'pairingDigest' | 'pairingExpiresAt' | 'onboardingSealed' | 'phoneVerifiedAt' | 'expiresAt'>>;
 
 export interface Store {
+  recordAnalytics(input: AnalyticsInput): Promise<void>;
+  listAnalytics(since: Date, limit: number): Promise<AnalyticsRow[]>;
+  pruneAnalytics(before: Date): Promise<void>;
   migrate(): Promise<void>;
   close(): Promise<void>;
 
