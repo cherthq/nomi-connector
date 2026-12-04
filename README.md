@@ -76,6 +76,11 @@ Deployment is one container (`Dockerfile`) with Postgres. See [Operations](#oper
 
 ## Operations
 
+**Link previews.** The home page publishes Open Graph and Twitter card metadata using `PUBLIC_ORIGIN`. Set it to the
+public HTTPS origin used for sharing and sign-in. The bundled `assets/nomi-preview.png` supplies the preview image and
+favicon; its URL includes a content digest so replacing the file changes the cache key. Preview text follows whether
+voice is enabled and never includes a person's companion name or account details.
+
 **One replica, no deploy overlap.** Run exactly one replica, and set the service so the old deployment stops before the
 new one starts. A connector binding has one holder at a time: a second process would fence the first. Give the process
 a short drain on stop; it closes its relay sockets first, so the next one takes the line at once.

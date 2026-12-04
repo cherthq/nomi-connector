@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { SAY, TRIAL_POLL_MS, TRIAL_SAY, type SetupView } from '../src/core/setup.js';
 import type { AttentionReason } from '../src/store/types.js';
-import { ASSET_CACHE, LOGO } from '../src/web/assets.js';
+import { ASSET_CACHE, LOGO, PREVIEW_IMAGE } from '../src/web/assets.js';
 import { START_LIMITED } from '../src/web/app.js';
 import { StartLimiter } from '../src/web/limit.js';
 import { renderNotFound, renderPage } from '../src/web/pages.js';
@@ -86,6 +86,33 @@ async function signInOverHttp(h: Harness, b: Browser, next = 'chert_key'): Promi
 }
 
 describe('setup over HTTP', () => {
+  it('publishes a public preview image and favicon using the configured origin, never request headers', async () => {
+    const h = harness({ voice: true, publicOrigin: 'https://connector.example.com' });
+    const res = await h.app.request('/', { headers: {
+      host: 'attacker.example', 'x-forwarded-host': 'attacker.example', 'x-forwarded-proto': 'http',
+    } });
+    const html = await res.text();
+    expect(html).toContain('<meta property="og:title" content="Text and call your Nomi">');
+    expect(html).toContain('<meta property="og:url" content="https://connector.example.com/">');
+    expect(html).toContain('<meta name="twitter:card" content="summary_large_image">');
+    const image = /<meta property="og:image" content="([^"]+)">/.exec(html)?.[1];
+    expect(image).toMatch(/^https:\/\/connector\.example\.com\/assets\/nomi-preview\.png\?v=[0-9a-f]{12}$/);
+    expect(html).toContain(`<meta name="twitter:image" content="${image}">`);
+    expect(html).toContain(`<link rel="icon" type="image/png" href="${new URL(image!).pathname}${new URL(image!).search}">`);
+    expect(html).not.toContain('attacker.example');
+    const picture = await h.app.request(new URL(image!).pathname + new URL(image!).search);
+    expect(picture.status).toBe(200);
+    expect(picture.headers.get('content-type')).toBe('image/png');
+    expect(picture.headers.get('cache-control')).toBe(ASSET_CACHE);
+    expect(picture.headers.has('set-cookie')).toBe(false);
+    const bytes = Buffer.from(await picture.arrayBuffer());
+    expect(bytes.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    expect(bytes.readUInt32BE(16)).toBe(894);
+    expect(bytes.readUInt32BE(20)).toBe(644);
+    expect(html).toContain('<meta property="og:image:width" content="894">');
+    expect(html).toContain('<meta property="og:image:height" content="644">');
+  });
+
   it('shows a server failure as its own page, not as Not found, and reveals nothing about it', async () => {
     const h = harness();
     h.setup.view = async () => { throw new Error('store unreachable at 10.0.0.1'); };
@@ -613,7 +640,7 @@ describe('page markup', () => {
       ['disconnected', view({ voice, step: 'disconnected', state: 'disconnected' })],
     ];
     return [
-      ...views.map(([name, v]): [string, string] => [name, renderPage({ view: v, nonce: NONCE, csrf: 'token', chertOrigin: CHERT_ORIGIN, now: NOW, nomis: NOMIS })]),
+      ...views.map(([name, v]): [string, string] => [name, renderPage({ view: v, nonce: NONCE, csrf: 'token', chertOrigin: CHERT_ORIGIN, publicOrigin: 'https://connector.example.com', now: NOW, nomis: NOMIS })]),
       ['not found', renderNotFound(NONCE)],
     ];
   }
@@ -625,7 +652,8 @@ describe('page markup', () => {
       expect(html, name).toContain(`<style nonce="${NONCE}">`);
       expect(html, name).not.toMatch(/\sstyle=/);
       expect(html, name).not.toMatch(/\son[a-z]+=/i);
-      expect(html, name).not.toMatch(/<link\b|@import|\ssrc="(https?:)?\/\//);
+      expect(html.match(/<link\b[^>]*>/g), name).toEqual([`<link rel="icon" type="image/png" href="${PREVIEW_IMAGE.src}">`]);
+      expect(html, name).not.toMatch(/@import|\ssrc="(https?:)?\/\//);
       expect(html.match(/url\((?!#)/g), name).toBeNull();
       expect(html, name).not.toMatch(/[\u2013\u2014]/);
     }
