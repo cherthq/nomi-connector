@@ -165,6 +165,7 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
     if (session) writeCookie(c, session);
     else if (getCookie(c, cookieName) !== undefined) clearCookie(c);
     return c.html(renderPage({
+      publicOrigin: config.publicOrigin,
       view, nonce: c.get('nonce'), csrf: session ? setup.csrfToken(session) : '', chertOrigin: config.chertOrigin, now: now(), nomis, nomisError,
     }));
   });

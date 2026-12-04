@@ -154,11 +154,14 @@ function asset(path: string, contentType: string, base64: string): [string, Asse
 /** Every asset by its path under /assets/. */
 export const ASSETS: ReadonlyMap<string, Asset> = new Map([
   asset('/assets/chert-logo.png', 'image/png', CHERT_LOGO_BASE64),
+  asset('/assets/nomi-preview.png', 'image/png', readFileSync('assets/nomi-preview.png').toString('base64')),
   ...VOICE_CHOICES.map(voice => asset(`/assets/voices/${voice}.mp3`, 'audio/mpeg', readFileSync(`assets/voices/${voice}.mp3`).toString('base64'))),
 ]);
 
 export const LOGO = ASSETS.get('/assets/chert-logo.png')!;
 export const LOGO_SIZE = { width: 1182, height: 247 } as const;
+export const PREVIEW_IMAGE = ASSETS.get('/assets/nomi-preview.png')!;
+export const PREVIEW_IMAGE_SIZE = { width: 894, height: 644 } as const;
 
 /** A year: the digest in each URL changes when the bytes change. */
 export const ASSET_CACHE = 'public, max-age=31536000, immutable';

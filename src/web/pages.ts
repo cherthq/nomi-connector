@@ -2,7 +2,7 @@ import { VOICE_CHOICES } from '../voice/voices.js';
 import { normalizePhone } from '../chert/control.js';
 import type { Limits, SetupView } from '../core/setup.js';
 import type { AttentionReason } from '../store/types.js';
-import { ASSETS, LOGO, LOGO_SIZE } from './assets.js';
+import { ASSETS, LOGO, LOGO_SIZE, PREVIEW_IMAGE, PREVIEW_IMAGE_SIZE } from './assets.js';
 
 /**
  * Server-rendered pages: no framework, a nonce'd inline style and script, and only this origin's own files (the Chert
@@ -18,6 +18,8 @@ export interface PageInput {
   /** The session's form token; empty without a session. */
   csrf: string;
   chertOrigin: string;
+  /** Configured public origin, never derived from request headers. */
+  publicOrigin: string;
   now: Date;
   /** The picker's Nomis (choose step, or a Nomi gone missing). */
   nomis?: Array<{ id: string; name: string }>;
@@ -895,12 +897,37 @@ function pollMs(view: SetupView): number {
 
 interface Layout {
   title: string;
+  publicOrigin?: string;
   nonce: string;
   csrf: string;
   attrs: string;
   content: string;
   voice: boolean | null;
   notes: string;
+}
+
+function socialMetadata(publicOrigin: string, voice: boolean | null): string {
+  const url = esc(new URL('/', publicOrigin).href);
+  const image = esc(new URL(PREVIEW_IMAGE.src, publicOrigin).href);
+  const title = voice ? 'Text and call your Nomi' : 'Text your Nomi';
+  const description = `Your Nomi, on your phone. Same companion. Same memory. ${voice ? 'iMessage and FaceTime Audio' : 'Over iMessage'}, through a Chert line.`;
+  const alt = 'A glowing speech bubble on a blue, purple and peach background';
+  return `<meta name="description" content="${description}">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Nomi on Chert">
+<meta property="og:title" content="${title}">
+<meta property="og:description" content="${description}">
+<meta property="og:url" content="${url}">
+<meta property="og:image" content="${image}">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="${PREVIEW_IMAGE_SIZE.width}">
+<meta property="og:image:height" content="${PREVIEW_IMAGE_SIZE.height}">
+<meta property="og:image:alt" content="${alt}">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="${title}">
+<meta name="twitter:description" content="${description}">
+<meta name="twitter:image" content="${image}">
+<meta name="twitter:image:alt" content="${alt}">`;
 }
 
 function layout(page: Layout): string {
@@ -913,6 +940,8 @@ function layout(page: Layout): string {
 <meta name="color-scheme" content="light dark">
 <meta name="csrf-token" content="${esc(page.csrf)}">
 <title>${esc(page.title)}</title>
+<link rel="icon" type="image/png" href="${esc(PREVIEW_IMAGE.src)}">
+${page.publicOrigin ? socialMetadata(page.publicOrigin, page.voice) : ''}
 <script nonce="${nonce}">${THEME_BOOT}</script>
 <style nonce="${nonce}">${STYLE}</style>
 </head>
@@ -938,7 +967,7 @@ export function renderPage(input: PageInput): string {
   const notice = view.notice ? `<div class="notice" role="status">${ICON.alert}<p>${esc(view.notice)}</p></div>` : '';
   const title = view.step === 'status' && view.nomi ? `${view.nomi.name} on Chert` : 'Link your Nomi';
   return layout({
-    title, nonce: input.nonce, csrf: input.csrf,
+    title, publicOrigin: input.publicOrigin, nonce: input.nonce, csrf: input.csrf,
     attrs: ` data-step="${esc(view.step)}" data-poll="${pollMs(view)}"${view.limited ? ' data-limited="1"' : ''}`,
     content: `${notice}${body(input)}`, voice: view.voice, notes: notes(view),
   });

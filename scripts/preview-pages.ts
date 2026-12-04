@@ -125,6 +125,7 @@ const byId = new Map(SAMPLES.map(sample => [sample.id, sample]));
 
 function render(pages: typeof PagesModule, sample: Sample, nonce: string, theme: string | null): string {
   let html = pages.renderPage({
+    publicOrigin: 'https://connector.example.com',
     view: sample.view, nonce, csrf: 'preview', chertOrigin: 'https://app.trychert.com', now, nomis: sample.nomis, nomisError: sample.nomisError ?? null,
   });
   if (sample.transform) html = sample.transform(html);
