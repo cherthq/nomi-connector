@@ -1,3 +1,4 @@
+import type { AnalyticsInput, AnalyticsRow } from '../analytics.js';
 import { randomUUID } from 'node:crypto';
 import type {
   Binding, BindingPatch, BindingState, CallPatch, CallRecord, InboundMessage, InboundPatch, InboundState, InboundTally, SecretName, SetupSession,
@@ -12,6 +13,19 @@ export class MemoryStore implements Store {
   private readonly calls = new Map<string, CallRecord>();
   private readonly sessions = new Map<string, SetupSession>();
   private readonly notices = new Map<string, Date>();
+
+  private readonly analytics = new Map<string, AnalyticsRow>();
+  async recordAnalytics(input: AnalyticsInput): Promise<void> {
+    const day = input.at.toISOString().slice(0,10), key = `${input.visitorId}:${day}:${input.event}`;
+    const old = this.analytics.get(key);
+    this.analytics.set(key, { visitorId: input.visitorId, event: input.event, day, firstAt: old?.firstAt ?? input.at, lastAt: input.at, count: (old?.count ?? 0) + 1 });
+  }
+  async listAnalytics(since: Date, limit: number): Promise<AnalyticsRow[]> {
+    return [...this.analytics.values()].filter(r => r.day >= since.toISOString().slice(0,10)).sort((a,b) => a.firstAt.getTime()-b.firstAt.getTime()).slice(0,limit).map(r => ({ ...r }));
+  }
+  async pruneAnalytics(before: Date): Promise<void> {
+    for (const [key,row] of this.analytics) if (row.day < before.toISOString().slice(0,10)) this.analytics.delete(key);
+  }
 
   async migrate(): Promise<void> {}
   async close(): Promise<void> {}

@@ -17,6 +17,7 @@ export interface PageInput {
   nonce: string;
   /** The session's form token; empty without a session. */
   csrf: string;
+  analytics?: boolean;
   chertOrigin: string;
   /** Configured public origin, never derived from request headers. */
   publicOrigin: string;
@@ -323,6 +324,15 @@ const THEME_BOOT = `try{var t=localStorage.getItem('nomi-theme');if(t==='light'|
 
 const SCRIPT = `
 (() => {
+  if (document.body.dataset.analytics === '1' && navigator.doNotTrack !== '1' && !navigator.globalPrivacyControl) {
+    const emit = event => fetch('/analytics/event', { method:'POST', credentials:'same-origin', keepalive:true,
+      headers:{'content-type':'application/json'}, body:JSON.stringify({event}) }).catch(() => {});
+    let viewed = false, engaged = false;
+    const view = () => { if (!viewed && document.visibilityState === 'visible') { viewed=true; void emit('view'); } };
+    view(); document.addEventListener('visibilitychange',view);
+    const engage = event => { if (event.isTrusted && !engaged) { engaged=true; void emit('engaged'); } };
+    document.addEventListener('pointerdown',engage,{passive:true}); document.addEventListener('keydown',engage,{passive:true});
+  }
   const root = document.documentElement;
   const toggle = document.getElementById('theme-toggle');
   if (toggle) {
@@ -968,8 +978,8 @@ export function renderPage(input: PageInput): string {
   const title = view.step === 'status' && view.nomi ? `${view.nomi.name} on Chert` : 'Link your Nomi';
   return layout({
     title, publicOrigin: input.publicOrigin, nonce: input.nonce, csrf: input.csrf,
-    attrs: ` data-step="${esc(view.step)}" data-poll="${pollMs(view)}"${view.limited ? ' data-limited="1"' : ''}`,
-    content: `${notice}${body(input)}`, voice: view.voice, notes: notes(view),
+    attrs: ` data-analytics="${input.analytics ? '1' : '0'}" data-step="${esc(view.step)}" data-poll="${pollMs(view)}"${view.limited ? ' data-limited="1"' : ''}`,
+    content: `${notice}${body(input)}${input.analytics && view.step === 'start' ? '<p class="hint">We use anonymous browser and setup counts to improve this connector. No keys or conversations are tracked. <a href="/?analytics=off">Turn off usage analytics</a></p>' : ''}`, voice: view.voice, notes: notes(view),
   });
 }
 

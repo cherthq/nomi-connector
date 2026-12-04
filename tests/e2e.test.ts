@@ -153,7 +153,7 @@ describe('the whole connector, end to end', () => {
     await new Promise(resolve => probe.close(resolve));
     origin = `http://127.0.0.1:${port}`;
     const config = loadConfig({
-      CONNECTOR_SEAL_KEY: randomBytes(32).toString('base64'), PUBLIC_ORIGIN: origin, CHERT_ORIGIN: fakes.chertOrigin,
+      OPERATOR_TOKEN: 'test-operator-token-for-analytics-12345', CONNECTOR_SEAL_KEY: randomBytes(32).toString('base64'), PUBLIC_ORIGIN: origin, CHERT_ORIGIN: fakes.chertOrigin,
       NOMI_ORIGIN: fakes.nomiOrigin, CHERT_RELAY_ORIGIN: fakes.relay.origin, POLL_INTERVAL_MS: '500',
       LIVEKIT_URL: 'wss://livekit.example.test', LIVEKIT_API_KEY: 'k', LIVEKIT_API_SECRET: 's', OPENAI_API_KEY: 'o',
     });
@@ -171,11 +171,13 @@ describe('the whole connector, end to end', () => {
     const res = await fetch(`${origin}/`, { headers: { cookie } });
     keep(res);
     const html = await res.text();
+    await fetch(`${origin}/analytics/event`,{method:'POST',headers:{cookie,origin,'content-type':'application/json'},body:JSON.stringify({event:'view'})});
     return { html, csrf: /<meta name="csrf-token" content="([^"]*)">/.exec(html)?.[1] ?? '' };
   }
   function keep(res: Response) {
-    const set = res.headers.get('set-cookie');
-    if (set) cookie = set.split(';')[0]!;
+    const jar = new Map(cookie.split('; ').filter(Boolean).map(pair => [pair.slice(0,pair.indexOf('=')),pair]));
+    for (const header of res.headers.getSetCookie()) { const pair=header.split(';')[0]!; jar.set(pair.slice(0,pair.indexOf('=')),pair); }
+    cookie = [...jar.values()].join('; ');
   }
   async function post(path: string, form: Record<string, string> = {}): Promise<Record<string, unknown>> {
     const { csrf } = await page();
@@ -207,6 +209,10 @@ describe('the whole connector, end to end', () => {
     expect(fakes.sent.map(s => s.text).join('\n')).toMatch(/Paired with Mia/);
     expect(fakes.activated[0]).toMatchObject({ action: 'activate', expected_binding_id: null, assignment_generation: 7 });
     expect(fakes.nomiAsked).toEqual([]);
+
+    await page();
+    const analytics = await fetch(`${origin}/operator/analytics`,{headers:{authorization:'Bearer test-operator-token-for-analytics-12345'}}).then(r => r.json()) as { started:number; completed:number };
+    expect(analytics).toMatchObject({ started:1,completed:1 });
 
     fakes.inbound.push({ id: 'text-1', line_id: LINE, direction: 'inbound', state: 'received', masked_recipient: '•••1111', text: 'I adopted a cat named Pepper', created_at: new Date(Date.now() + 1000).toISOString() });
     await eventually(() => fakes.sent.some(s => s.text === 'Mia heard: I adopted a cat named Pepper'), 8000, `text answered (sent ${JSON.stringify(fakes.sent.map(s => s.text.slice(0, 30)))}, asked ${fakes.nomiAsked.length})`);

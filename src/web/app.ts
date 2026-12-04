@@ -1,4 +1,5 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { type Analytics, type AnalyticsEvent } from '../analytics.js';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { getConnInfo } from '@hono/node-server/conninfo';
 import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
@@ -30,6 +31,7 @@ export interface WebDeps {
   clock?: () => Date;
   /** Readiness and the operator's activity counts. Without it `/readyz` answers 503 and the operator view has bindings only. */
   ops?: Ops;
+  analytics?: Analytics;
   /** Limits on starting a sign-in; the defaults suit one process. */
   startLimits?: Partial<StartLimits>;
 }
@@ -56,7 +58,7 @@ function clientAddress(c: Context<AppEnv>): string {
 }
 
 export function createApp(deps: WebDeps): Hono<AppEnv> {
-  const { setup, sealer, config, log, ops } = deps;
+  const { setup, sealer, config, log, ops, analytics } = deps;
   const app = new Hono<AppEnv>();
   const secure = config.publicOrigin.startsWith('https://');
   const cookieName = secure ? '__Host-nomi_setup' : 'nomi_setup';
@@ -85,7 +87,42 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
   const clearCookie = (c: Context<AppEnv>) => setCookie(c, cookieName, '', { httpOnly: true, secure, sameSite: 'Lax', path: '/', maxAge: 0 });
   const sameOrigin = (c: Context<AppEnv>) => c.req.header('origin') === config.publicOrigin;
 
+  const visitorCookie = secure ? '__Host-nomi_visitor' : 'nomi_visitor';
+  const optOutCookie = secure ? '__Host-nomi_no_analytics' : 'nomi_no_analytics';
+  const analyticsLimits = new StartLimiter({ clientBurst: 20, clientPerMinute: 30, globalBurst: 100, globalPerMinute: 600 }, () => now().getTime());
+  const allowedAnalytics = (c: Context<AppEnv>) => Boolean(analytics) && c.req.header('dnt') !== '1' && c.req.header('sec-gpc') !== '1'
+    && !getCookie(c, optOutCookie) && !/bot|crawler|spider|curl|python|httpx|headless|wget|hngine|drakma|^ruby$/i.test(c.req.header('user-agent') ?? '');
+  const visitorSign = (value: string) => createHmac('sha256', signingKey).update(`nomi-analytics\u0000${value}`).digest('base64url');
+  const visitorFrom = (c: Context<AppEnv>): string | undefined => {
+    if (!allowedAnalytics(c)) return undefined;
+    const value = getCookie(c, visitorCookie);
+    if (!value || value.length > 150) return undefined;
+    const [id, expires, sig] = value.split('.');
+    if (!id || !/^[0-9a-f-]{36}$/.test(id) || !expires || !sig || Number(expires) <= now().getTime()) return undefined;
+    const a = Buffer.from(visitorSign(`${id}.${expires}`)), b = Buffer.from(sig);
+    return a.length === b.length && timingSafeEqual(a,b) ? id : undefined;
+  };
+  const track = (c: Context<AppEnv>, event: AnalyticsEvent) => {
+    const id = visitorFrom(c); if (id) analytics?.record(id,event);
+  };
+  const trackView = (c: Context<AppEnv>, view: Awaited<ReturnType<SetupService['view']>>) => {
+    if (view.step === 'status') track(c, view.limited ? 'existing' : 'complete');
+    else if (view.step !== 'start' && view.step !== 'signin' && view.step !== 'disconnected') {
+      track(c,'signed_in');
+      if (view.step === 'trial_line' || view.step === 'trial_verify') track(c,view.step);
+    }
+  };
+  const actionEvents: Record<string, AnalyticsEvent> = {
+    '/setup/start':'started', '/setup/chert-key':'chert_key', '/setup/nomi-key':'nomi_key',
+    '/setup/nomi':'chosen', '/setup/phone':'phone',
+  };
+  const errorEvents: Record<string, AnalyticsEvent> = {
+    '/setup/start':'error_start', '/setup/trial-line':'error_trial_line', '/setup/chert-key':'error_chert_key',
+    '/setup/nomi-key':'error_nomi_key', '/setup/nomi':'error_nomi', '/setup/phone':'error_phone', '/setup/pair-code':'error_pair_code',
+  };
+
   const failure = (c: Context<AppEnv>, error: unknown) => {
+    const event = errorEvents[c.req.path]; if (event) track(c,event);
     if (error instanceof SetupError) {
       log.info('web_refused', { path: c.req.path, code: error.code });
       return c.json({ ok: false, error: error.message }, error.status);
@@ -151,6 +188,12 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
   });
 
   app.get('/', async c => {
+    if (c.req.query('analytics') === 'off') setCookie(c, optOutCookie, '1', { httpOnly: true, secure, sameSite: 'Lax', path: '/', maxAge: 30 * 86_400 });
+    const measure = allowedAnalytics(c) && c.req.query('analytics') !== 'off';
+    if (measure && !visitorFrom(c)) {
+      const value = `${randomUUID()}.${now().getTime() + 30 * 86_400_000}`;
+      setCookie(c, visitorCookie, `${value}.${visitorSign(value)}`, { httpOnly: true, secure, sameSite: 'Lax', path: '/', maxAge: 30 * 86_400 });
+    }
     const session = await sessionFrom(c);
     const view = await setup.view(session);
     let nomis: Array<{ id: string; name: string }> | undefined;
@@ -165,9 +208,25 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
     if (session) writeCookie(c, session);
     else if (getCookie(c, cookieName) !== undefined) clearCookie(c);
     return c.html(renderPage({
-      publicOrigin: config.publicOrigin,
+      publicOrigin: config.publicOrigin, analytics: measure,
       view, nonce: c.get('nonce'), csrf: session ? setup.csrfToken(session) : '', chertOrigin: config.chertOrigin, now: now(), nomis, nomisError,
     }));
+  });
+
+  /** Browser confirmation only: no DOM, form values, referrer URLs, IP addresses or user agents are stored. */
+  app.post('/analytics/event', async c => {
+    if (!analytics || !sameOrigin(c)) return c.body(null,404);
+    const id = visitorFrom(c);
+    if (!id || !analyticsLimits.take(id)) return c.body(null,204);
+    const body: unknown = await c.req.json().catch(() => null);
+    if (!body || typeof body !== 'object' || Object.keys(body).length !== 1 || !('event' in body)
+      || (body.event !== 'view' && body.event !== 'engaged')) return c.body(null,400);
+    analytics.record(id,body.event);
+    if (body.event === 'view') {
+      try { trackView(c, await setup.view(await sessionFrom(c), { limits: false })); }
+      catch { log.warn('analytics_view_failed'); }
+    }
+    return c.body(null,204);
   });
 
   /**
@@ -194,6 +253,7 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
     }
     writeCookie(c, session);
     const view = await setup.view(session, { limits: false });
+    trackView(c,view);
     return c.json({ step: view.step, state: view.state, reason: view.reason, calls: view.calls, ...(view.limited ? { limited: true } : {}) });
   });
 
@@ -213,6 +273,7 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
     try {
       const session = await setup.startSignIn(current);
       writeCookie(c, session);
+      track(c,'started');
       return c.json({ ok: true });
     } catch (error) {
       return failure(c, error);
@@ -228,6 +289,7 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
     const form = await readForm(c);
     try {
       const extra = await handler(session, form);
+      const event = actionEvents[path]; if (event) track(c,event);
       return c.json({ ok: true, ...(extra ?? {}) });
     } catch (error) {
       return failure(c, error);
@@ -286,6 +348,11 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
     if (!operator(c) || !ops) return c.notFound();
     const [bindings, activity] = await Promise.all([setup.operatorSummary(), ops.activity()]);
     return c.json(compactSummary(bindings, activity));
+  });
+
+  app.get('/operator/analytics', async c => {
+    if (!operator(c) || !analytics) return c.notFound();
+    return c.json(await analytics.report());
   });
 
   return app;

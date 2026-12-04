@@ -1,3 +1,4 @@
+import { Analytics } from './analytics.js';
 import { serve } from '@hono/node-server';
 import type { AddressInfo } from 'node:net';
 import { ChertControl } from './chert/control.js';
@@ -122,7 +123,12 @@ export async function startService(config: Config, log: Logger, overrides: Servi
   });
 
   const ops = new Ops({ store, log, running: () => supervisor?.counts() ?? { loops: 0, holders: 0 } });
-  const app = createApp({ setup, sealer, config, log, ops });
+  const analytics = new Analytics(store, log);
+  const app = createApp({ setup, sealer, config, log, ops, analytics });
+  const prune = () => store.pruneAnalytics(new Date(Date.now() - 90 * 86_400_000)).catch(() => log.warn('analytics_prune_failed'));
+  void prune();
+  const analyticsSweep = setInterval(() => { void prune(); }, 24 * 60 * 60_000);
+  analyticsSweep.unref();
   const server = serve({ fetch: app.fetch, port: overrides.port ?? config.port, hostname: overrides.port === undefined ? '0.0.0.0' : '127.0.0.1' });
   await new Promise<void>(resolve => (server.listening ? resolve() : server.once('listening', () => resolve())));
   const port = (server.address() as AddressInfo).port;
@@ -142,9 +148,11 @@ export async function startService(config: Config, log: Logger, overrides: Servi
     stop() {
       stopping ??= (async () => {
         clearInterval(sweep);
+        clearInterval(analyticsSweep);
         // Relay sockets close first, so a new deployment can take the line at once.
         await supervisor!.stop().catch(error => log.error('supervisor_stop_failed', { error }));
         await new Promise<void>(resolve => server.close(() => resolve()));
+        await analytics.flush();
         await store.close().catch(() => undefined);
       })();
       return stopping;

@@ -185,3 +185,32 @@ it does not change the host's system clock or external provider clocks.
 
 The live voice smoke can exercise a chosen voice and simulated host skew with `VOICE_SMOKE_CHOICE=ash` and
 `VOICE_SMOKE_HOST_SKEW_MS=86400000`. It uses real OpenAI and LiveKit services with synthetic words, not a Nomi chat.
+
+## Visitor and setup analytics
+
+The connector records visible-page JavaScript confirmations under a random, signed browser cookie
+that lasts 30 days. A click or keypress records engagement separately. Known bot user agents,
+Do Not Track, Global Privacy Control and the page's analytics opt-out are excluded. Browser IDs
+are not people: automation, cookie resets and different devices can affect the counts.
+
+Only fixed event names, random visitor IDs, daily counts and timestamps are stored. No API keys,
+form contents, phone numbers, Nomi names, conversations, IP addresses, referrer URLs or user agents
+are saved in analytics. Existing platform request logs are separate. The additive version 7
+migration creates a new table; daily records are retained for 90 days and reports cover 30 UTC
+calendar days. Existing data is not backfilled. Rolling back the application leaves the unused
+analytics table in place and requires no Mac installation.
+
+`GET /operator/analytics` uses the existing operator bearer token and returns aggregate counts
+only. It includes browser visits, engagement, setup milestones, failed step submissions and
+unfinished setups with no progress for 30 minutes. A completion requires a tracked setup start,
+phone entry and ready status; returning-account sign-ins are excluded. Browser closure before
+status confirmation, blocked tracking or dropped telemetry can undercount. Counts are capped and
+explicitly marked partial if more than 50,000 daily event rows match the window. Telemetry writes
+are bounded and serialized so analytics failures do not stop setup or occupy the whole database pool.
+
+For a local dashboard, copy `scripts/analytics-dashboard.mjs` and `scripts/analytics-dashboard.html`
+to a private local folder. Add `dashboard-config.json` containing `project`, `service`, `environment`
+and `cwd` for the Railway service, plus optional `npx` executable path. Run the script with Node.
+It opens a loopback-only dashboard with a Refresh button using the existing Railway CLI sign-in.
+No operator token is copied into the local HTML or returned to the browser. Keep the launcher
+running while using the dashboard. Refresh errors preserve the previous values and their timestamp.

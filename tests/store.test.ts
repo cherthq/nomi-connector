@@ -10,6 +10,19 @@ function contract(name: string, make: () => Promise<Store>) {
     let store: Store;
     beforeAll(async () => { store = await make(); await store.migrate(); await store.migrate(); });
 
+    it('persists daily analytics atomically, isolates visitors, and prunes only old days', async () => {
+      const id = '88888888-8888-4888-8888-888888888888';
+      const at = new Date('2026-12-04T20:00:00Z');
+      await Promise.all([store.recordAnalytics({ visitorId:id,event:'view',at }),store.recordAnalytics({ visitorId:id,event:'view',at })]);
+      await store.recordAnalytics({ visitorId:id,event:'engaged',at });
+      await store.recordAnalytics({ visitorId:id,event:'view',at:new Date('2026-12-03T20:00:00Z') });
+      const rows = await store.listAnalytics(new Date('2026-12-04T00:00:00Z'),10);
+      expect(rows).toHaveLength(2);
+      expect(rows.find(r => r.event === 'view')).toMatchObject({ visitorId:id,day:'2026-12-04',count:2 });
+      await store.pruneAnalytics(new Date('2026-12-04T00:00:00Z'));
+      expect(await store.listAnalytics(new Date('2026-12-01T00:00:00Z'),10)).toHaveLength(2);
+    });
+
     it('creates a binding in setup, patches it and lists by state', async () => {
       const binding = await store.createBinding();
       expect(binding.state).toBe('setup');
