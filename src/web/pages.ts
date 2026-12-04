@@ -1,7 +1,8 @@
+import { VOICE_CHOICES } from '../voice/voices.js';
 import { normalizePhone } from '../chert/control.js';
 import type { Limits, SetupView } from '../core/setup.js';
 import type { AttentionReason } from '../store/types.js';
-import { LOGO, LOGO_SIZE } from './assets.js';
+import { ASSETS, LOGO, LOGO_SIZE } from './assets.js';
 
 /**
  * Server-rendered pages: no framework, a nonce'd inline style and script, and only this origin's own files (the Chert
@@ -166,10 +167,10 @@ cursor:pointer;transition:background-color .2s,border-color .2s,color .2s,transf
 /* Fields */
 .field{margin-top:clamp(16px,2.8vh,22px)}
 label{display:block;margin-bottom:6px;font-size:14px;font-weight:600}
-input[type=password],input[type=tel],input[type=text]{display:block;width:100%;height:44px;padding:0 14px;font:inherit;font-size:16px;
+select,input[type=password],input[type=tel],input[type=text]{display:block;width:100%;height:44px;padding:0 14px;font:inherit;font-size:16px;
 color:var(--ink);background:var(--raised);border:1px solid var(--line-strong);border-radius:12px;transition:border-color .2s}
-input[type=password]:hover,input[type=tel]:hover,input[type=text]:hover{border-color:var(--muted)}
-input[type=password]:focus-visible,input[type=tel]:focus-visible,input[type=text]:focus-visible{border-color:var(--focus);outline-offset:1px}
+select:hover,input[type=password]:hover,input[type=tel]:hover,input[type=text]:hover{border-color:var(--muted)}
+select:focus-visible,input[type=password]:focus-visible,input[type=tel]:focus-visible,input[type=text]:focus-visible{border-color:var(--focus);outline-offset:1px}
 input[aria-invalid=true]{border-color:var(--error)}
 input::placeholder{color:var(--muted);opacity:1}
 .error{margin-top:8px;font-size:13px;font-weight:500;line-height:1.45;color:var(--error)}
@@ -418,6 +419,19 @@ const SCRIPT = `
       }
     });
   }
+  let preview;
+  for (const button of document.querySelectorAll('[data-voice-preview]')) {
+    button.addEventListener('click', async () => {
+      if (preview) preview.pause();
+      const status = button.closest('.field').querySelector('[data-preview-status]');
+      const voice = button.dataset.voicePreview;
+      status.textContent = 'Playing ' + voice + ' preview';
+      preview = new Audio(button.dataset.voiceSrc);
+      const current = preview;
+      current.addEventListener('ended', () => { if (preview === current) status.textContent = ''; });
+      try { await current.play(); } catch (error) { status.textContent = 'Preview could not play. Try again.'; }
+    });
+  }
   for (const img of document.querySelectorAll('.avatar img')) {
     const drop = () => img.remove();
     if (img.complete && img.naturalWidth === 0) drop(); else img.addEventListener('error', drop);
@@ -526,9 +540,19 @@ function chertKeyHow(chertOrigin: string): string {
 
 const NOMI_KEY_HOW = 'In the Nomi app, open Profile, then Integrations, and copy your API key.';
 
-function picker(nomis: Array<{ id: string; name: string }>, button: string): string {
+function picker(nomis: Array<{ id: string; name: string }>, button: string, view?: SetupView): string {
   const items = nomis.map((nomi, index) => `<label class="nomi"><input type="radio" name="nomiId" value="${esc(nomi.id)}"${index === 0 ? ' required' : ''}>${avatar(nomi)}<span class="name">${esc(nomi.name)}</span><span class="tick" aria-hidden="true">${ICON.check}</span></label>`).join('');
-  return form('/setup/nomi', `<fieldset class="nomis"><legend class="sr-only">Your Nomis</legend>${items}</fieldset>`, submit(button));
+  return form('/setup/nomi', `<fieldset class="nomis"><legend class="sr-only">Your Nomis</legend>${items}</fieldset>${view?.voice ? voicePicker(view.voiceChoice) : ''}`, submit(button));
+}
+
+function voicePicker(selected: string | null): string {
+  return `<div class="field"><label for="voice-choice">Call voice</label>
+<select id="voice-choice" name="voiceChoice" aria-describedby="voice-hint">
+<option value="automatic"${!selected ? ' selected' : ''}>Automatic</option>
+${VOICE_CHOICES.map(voice => `<option value="${voice}"${selected === voice ? ' selected' : ''}>${voice[0]!.toUpperCase()}${voice.slice(1)}</option>`).join('')}
+</select><p class="hint" id="voice-hint">OpenAI-generated audio, different from your Nomi’s voice in the app. Automatic keeps the current voice selection. Changes apply on your next call.</p>
+<div class="actions">${VOICE_CHOICES.map(voice => `<button type="button" class="btn secondary" data-voice-preview="${voice}" data-voice-src="${esc(ASSETS.get(`/assets/voices/${voice}.mp3`)!.src)}" aria-label="Preview ${voice}">Hear ${voice[0]!.toUpperCase()}${voice.slice(1)}</button>`).join('')}</div>
+<p class="hint" data-preview-status role="status"></p></div>`;
 }
 
 const chevron = `<span class="chev" aria-hidden="true">${ICON.chevron}</span>`;
@@ -671,7 +695,7 @@ ${nomiKeyForm('Connect Nomi')}`;
   }
   return `${progress(view)}<h1>Choose your Nomi</h1>
 <p class="lead">Texts${view.voice ? ' and calls' : ''} on your Chert line go to the Nomi you choose.</p>
-${picker(nomis, 'Use this Nomi')}`;
+${picker(nomis, 'Use this Nomi', view)}`;
 }
 
 function phoneForm(view: SetupView, button: string): string {
@@ -815,7 +839,7 @@ ${accordion('<h2 id="limits-h">Costs and limits</h2>', list(limitsItems(view)))}
 </div>
 <section aria-labelledby="manage-h"><h2 class="manage-h" id="manage-h">Manage</h2>
 <div class="accordion">
-${view.limited ? '' : `${accordion('Replace the Nomi API key', `<p>${NOMI_KEY_HOW}</p>${nomiKeyForm('Save Nomi key', 'nomi-key-manage')}`, 'minor')}
+${view.limited ? '' : `${view.voice ? accordion('Call voice', form('/setup/voice', voicePicker(view.voiceChoice), submit('Save voice')), 'minor') : ''}${accordion('Replace the Nomi API key', `<p>${NOMI_KEY_HOW}</p>${nomiKeyForm('Save Nomi key', 'nomi-key-manage')}`, 'minor')}
 ${accordion('Replace the Chert API key', `${chertKeyHow(chertOrigin)}${chertKeyForm('Save key', 'chert-key-manage')}`, 'minor')}`}
 ${accordion('Sign in with Chert again', `<p>Renews this connector’s Chert sign-in for another 30 days.</p>${signInForm('Sign in with Chert')}`, 'minor')}
 ${accordion('Disconnect', `<p>Your Nomi stops answering on this line at once, waiting texts are dropped, and this connector deletes your keys and phone number.</p>

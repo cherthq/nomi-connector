@@ -78,24 +78,36 @@ describe('decision budget', () => {
     resource_expires_at: at + 600_000, ...overrides,
   });
 
+  it('uses server time despite a host clock hours ahead or behind, including later jumps', () => {
+    for (const skew of [-86_400_000, 86_400_000]) {
+      const clock = new FakeClock(at + skew);
+      const budget = new Budget(clock, timing());
+      expect(budget.remaining(true)).toBe(3750);
+      expect(budget.serverNow()).toBe(at + 250);
+      clock.advance(1000, -2 * skew);
+      expect(budget.remaining(true)).toBe(2750);
+      expect(budget.serverNow()).toBe(at + 1250);
+    }
+  });
+
   it('counts down to the preparation and decision deadlines', () => {
     const clock = new FakeClock(at + 100);
     const budget = new Budget(clock, timing());
-    expect(budget.remaining(true)).toBe(3900);
-    expect(budget.remaining()).toBe(4900);
+    expect(budget.remaining(true)).toBe(3750);
+    expect(budget.remaining()).toBe(4750);
     clock.advance(3000);
-    expect(budget.remaining(true)).toBe(900);
+    expect(budget.remaining(true)).toBe(750);
     clock.advance(1000);
     expect(budget.remaining(true)).toBe(0);
     expect(fault(() => budget.assert(true))).toBe('deadline_exceeded');
-    expect(budget.remaining()).toBe(900);
+    expect(budget.remaining()).toBe(750);
   });
 
   it('uses the relay remaining time and the monotonic clock, so a wall clock step cannot extend it', () => {
     const clock = new FakeClock(at);
     const budget = new Budget(clock, timing({ remaining_ms: 2500 }));
-    expect(budget.remaining()).toBe(2500);
-    expect(budget.remaining(true)).toBe(1500);
+    expect(budget.remaining()).toBe(2250);
+    expect(budget.remaining(true)).toBe(1250);
     // The wall clock jumps back two seconds: the monotonic count still runs out on time.
     clock.advance(1500, -2000);
     expect(budget.remaining(true)).toBe(0);
@@ -109,7 +121,7 @@ describe('decision budget', () => {
       { prepare_deadline_at: at + 4500 },
       { prepare_deadline_at: at },
       { sent_at: at - 1 },
-      { sent_at: at + 1000, remaining_ms: 4000 },
+      { sent_at: at + 5001, remaining_ms: 0 },
       { remaining_ms: 6000 },
       { resource_expires_at: at + 5000 },
       { resource_expires_at: at + 2 * 60 * 60 * 1000 + 1 },
@@ -117,8 +129,9 @@ describe('decision budget', () => {
     for (const overrides of bad) expect(fault(() => new Budget(clock, timing(overrides)))).toBe('invalid_deadline');
   });
 
-  it('accepts a sender clock slightly ahead, and no more', () => {
+  it('does not reject an otherwise valid server window because the host clock differs', () => {
     expect(fault(() => new Budget(new FakeClock(at - 200), timing()))).toBeUndefined();
-    expect(fault(() => new Budget(new FakeClock(at - 400), timing()))).toBe('invalid_deadline');
+    expect(fault(() => new Budget(new FakeClock(at - 400), timing()))).toBeUndefined();
+    expect(new Budget(new FakeClock(at), timing({ sent_at: at + 5000, remaining_ms: 0 })).remaining()).toBe(0);
   });
 });

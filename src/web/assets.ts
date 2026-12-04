@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { VOICE_CHOICES } from '../voice/voices.js';
 import { createHash } from 'node:crypto';
 
 /**
@@ -152,6 +154,7 @@ function asset(path: string, contentType: string, base64: string): [string, Asse
 /** Every asset by its path under /assets/. */
 export const ASSETS: ReadonlyMap<string, Asset> = new Map([
   asset('/assets/chert-logo.png', 'image/png', CHERT_LOGO_BASE64),
+  ...VOICE_CHOICES.map(voice => asset(`/assets/voices/${voice}.mp3`, 'audio/mpeg', readFileSync(`assets/voices/${voice}.mp3`).toString('base64'))),
 ]);
 
 export const LOGO = ASSETS.get('/assets/chert-logo.png')!;

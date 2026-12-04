@@ -141,6 +141,14 @@ describe('line holder', () => {
     return { socket, live, call, decision };
   }
 
+  it.each([-86_400_000, 86_400_000])('accepts a fresh server offer with a host skew of %i ms and uses the latest saved voice', async skew => {
+    h.deps.options = { ...h.deps.options, clock: { wall: () => Date.now() + skew, mono: () => performance.now() } };
+    h.holder = new LineHolder(h.deps);
+    await h.store.updateBinding(h.binding.id, { voiceChoice: 'ash' });
+    await accepted();
+    expect(h.voice.calls[0]!.spec.voiceChoice).toBe('ash');
+  });
+
   it('accepts the owner once the agent is in the room, before the preparation deadline', async () => {
     const { call, decision } = await accepted();
     expect(Date.now()).toBeLessThan(call.prepare_deadline_at);
@@ -220,7 +228,7 @@ describe('line holder', () => {
     const { socket, live } = await connected();
     h.rooms.createDelayMs = 900;
     const now = Date.now();
-    const call = offer(live, { deadline_at: now + 1600, prepare_deadline_at: now + 600, remaining_ms: 1400 });
+    const call = offer(live, { deadline_at: now + 1600, prepare_deadline_at: now + 600, remaining_ms: 1600 });
     relay.send(socket, call);
     expect(await relay.frame(socket, f => f.type === 'call.decision')).toMatchObject({ reason: 'preparation_failed' });
     await eventually(() => h.rooms.deleted.includes(`nomi-${call.call_id.toLowerCase()}`));
@@ -276,7 +284,7 @@ describe('line holder', () => {
     expect(voice.notices).toEqual([]);
     await eventually(() => voice.notices.length === 1);
     expect(voice.notices).toEqual(['We are almost out of time on this call.']);
-    expect(Date.now()).toBeGreaterThanOrEqual(now + 5200 - 4800 - 50);
+    expect(Date.now()).toBeGreaterThanOrEqual(now + 5200 - 4800 - 300);
   });
 
   it('never warns a call that was not greeted, or one that already ended', async () => {

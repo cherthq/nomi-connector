@@ -135,7 +135,7 @@ describe('setup over HTTP', () => {
     expect(avatar.headers.get('content-type')).toBe('image/webp');
     expect([...avatar.headers.values()].join(' ')).not.toContain(NOMI_KEY);
 
-    expect((await b.post('/setup/nomi', { nomiId: NOMI_A })).json).toEqual({ ok: true });
+    expect((await b.post('/setup/nomi', { nomiId: NOMI_A, voiceChoice: 'ash' })).json).toEqual({ ok: true });
     page = await b.get('/');
     expect(page.text).toContain('data-step="phone"');
     expect(page.text).toContain('Before you pair: costs and limits');
@@ -158,6 +158,11 @@ describe('setup over HTTP', () => {
     expect(page.text).toContain(`href="sms:${LINE_NUMBER}"`);
     expect(page.text).toContain(`href="facetime-audio:${LINE_NUMBER}"`);
     expect(page.text).toContain('Ending in 0100');
+    expect(page.text).toContain('value="ash" selected');
+    expect((await b.post('/setup/voice', { voiceChoice: 'alloy' }, { csrf: 'wrong' })).res.status).toBe(403);
+    expect((await b.post('/setup/voice', { voiceChoice: 'unlisted' })).res.status).toBe(422);
+    expect((await b.post('/setup/voice', { voiceChoice: 'alloy' })).res.status).toBe(200);
+    expect((await h.store.getBinding(binding!.id))!.voiceChoice).toBe('alloy');
     expect(page.text).toContain('Costs and limits');
     expect(page.text).toContain('Conversations already saved in Nomi stay in Nomi.');
 
@@ -579,7 +584,7 @@ describe('page markup', () => {
   const NOW = new Date('2026-11-30T12:00:00Z');
   const NOMIS = [{ id: NOMI_A, name: 'Ava' }, { id: 'nomi-b', name: 'Juniper' }];
   const view = (patch: Partial<SetupView>): SetupView => ({
-    step: 'start', notice: null, voice: true, signIn: null, trial: null, lineNumber: LINE_NUMBER, ownerLast4: '0100', nomi: null,
+    step: 'start', notice: null, voice: true, voiceChoice: null, signIn: null, trial: null, lineNumber: LINE_NUMBER, ownerLast4: '0100', nomi: null,
     pairing: { active: false, expiresAt: null }, state: 'setup', reason: null, calls: 'unavailable', loginExpiresAt: null, limits: null, limited: false,
     ...patch,
   });
@@ -679,4 +684,16 @@ describe('page markup', () => {
     expect(key).toMatch(/<input id="chert-key"[^>]*>\s*<p class="hint" id="chert-key-hint">[^<]*<\/p><\/div><p class="error" role="alert"><\/p><div class="actions">/);
     expect(key).toContain("field.setAttribute('aria-invalid', 'true')");
   });
+});
+
+it('serves only fixed voice previews with same-origin media policy and no synthesis endpoint', async () => {
+  const h = harness();
+  for (const voice of ['coral', 'ash', 'alloy']) {
+    const response = await h.app.request(`/assets/voices/${voice}.mp3`);
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-type')).toBe('audio/mpeg');
+    expect(response.headers.get('content-security-policy')).toContain("media-src 'self'");
+    expect((await response.arrayBuffer()).byteLength).toBeGreaterThan(1000);
+  }
+  expect((await h.app.request('/assets/voices/unknown.mp3')).status).toBe(404);
 });

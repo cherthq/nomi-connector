@@ -221,16 +221,15 @@ export const systemClock: Clock = { wall: () => Date.now(), mono: () => performa
 export const MAX_DECISION_WINDOW_MS = 10_000;
 /** A connector call's resources live at most two hours. */
 export const MAX_RESOURCE_MS = 2 * 60 * 60 * 1000;
-/** Clock difference tolerated between Chert and this process. */
-const MAX_SKEW_MS = 250;
+/** Reserve for relay transit. Chert's database still enforces the authoritative deadline on every decision. */
+export const RELAY_TRANSIT_RESERVE_MS = 250;
 
 export type OfferTiming = Pick<Incoming, 'created_at' | 'sent_at' | 'deadline_at' | 'prepare_deadline_at' | 'remaining_ms' | 'resource_expires_at'>;
 
 /**
- * How long is left to answer one offer. The offer's own times are checked first: an offer whose window is malformed,
- * longer than the protocol allows, or sent from a clock too far ahead is refused with `invalid_deadline`. The time left
- * is the smaller of the wall time to the deadline and the relay's `remaining_ms` measured on the monotonic clock, so a
- * skewed or stepped wall clock can only shorten it.
+ * Consume the server-issued remaining budget with monotonic elapsed time. Host wall time is never used for admission.
+ * The authenticated relay supplies these timestamps; a delayed frame cannot extend Chert's database deadline.
+ * Local preparation may be attempted for a delayed frame, but a late decision is refused centrally and cleaned up.
  */
 export class Budget {
   private readonly startedMono: number;
@@ -238,19 +237,19 @@ export class Budget {
   private readonly prepareCap: number;
 
   constructor(private readonly clock: Clock, private readonly timing: OfferTiming) {
-    if (!validTiming(timing, clock.wall())) throw new Fault('invalid_deadline');
-    const now = clock.wall();
+    if (!validTiming(timing)) throw new Fault('invalid_deadline');
     this.startedMono = clock.mono();
-    const inFlight = Math.max(0, now - timing.sent_at);
-    this.cap = Math.max(0, Math.min(timing.deadline_at - now, timing.remaining_ms - inFlight));
-    this.prepareCap = Math.max(0, Math.min(timing.prepare_deadline_at - now, this.cap - (timing.deadline_at - timing.prepare_deadline_at)));
+    this.cap = Math.max(0, timing.remaining_ms - RELAY_TRANSIT_RESERVE_MS);
+    this.prepareCap = Math.max(0, this.cap - (timing.deadline_at - timing.prepare_deadline_at));
   }
 
-  /** Milliseconds left to the decision deadline, or with `prepare` to the preparation deadline. Never negative. */
+  /** An estimate of Chert time for this call, independent of wall-clock changes. */
+  serverNow(): number {
+    return Math.max(this.timing.sent_at, this.timing.deadline_at - this.timing.remaining_ms) + RELAY_TRANSIT_RESERVE_MS + Math.max(0, this.clock.mono() - this.startedMono);
+  }
+
   remaining(prepare = false): number {
-    const wallLeft = (prepare ? this.timing.prepare_deadline_at : this.timing.deadline_at) - this.clock.wall();
-    const monoLeft = (prepare ? this.prepareCap : this.cap) - Math.max(0, this.clock.mono() - this.startedMono);
-    return Math.max(0, Math.min(wallLeft, monoLeft));
+    return Math.max(0, (prepare ? this.prepareCap : this.cap) - Math.max(0, this.clock.mono() - this.startedMono));
   }
 
   assert(prepare = false): void {
@@ -258,13 +257,13 @@ export class Budget {
   }
 }
 
-function validTiming(t: OfferTiming, now: number): boolean {
+function validTiming(t: OfferTiming): boolean {
   const values = [t.created_at, t.sent_at, t.deadline_at, t.prepare_deadline_at, t.remaining_ms, t.resource_expires_at];
   if (!values.every(Number.isFinite)) return false;
   if (t.deadline_at <= t.created_at || t.deadline_at - t.created_at > MAX_DECISION_WINDOW_MS) return false;
   if (t.prepare_deadline_at <= t.created_at || t.prepare_deadline_at > t.created_at + MAX_DECISION_WINDOW_MS - 1000) return false;
   if (t.deadline_at - t.prepare_deadline_at < 1000) return false;
-  if (t.sent_at < t.created_at || t.sent_at - now > MAX_SKEW_MS) return false;
+  if (t.sent_at < t.created_at || t.sent_at > t.deadline_at) return false;
   if (t.remaining_ms < 0 || t.remaining_ms > t.deadline_at - t.sent_at) return false;
   // The room must outlive the answer, and nothing of a call may outlive two hours.
   return t.resource_expires_at > t.deadline_at && t.resource_expires_at <= t.created_at + MAX_RESOURCE_MS;
