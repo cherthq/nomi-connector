@@ -77,6 +77,7 @@ interface LiveCall {
   callId: string;
   frame: Incoming;
   phase: CallPhase;
+  serverNow: () => number;
   decision: Promise<Decision>;
   /** Aborted when the call ends; stops its preparation and its readiness reads. */
   stop: AbortController;
@@ -221,7 +222,7 @@ export class LineHolder extends EventEmitter<LineHolderEvents> {
     if (this.call || companion.activeCall) return this.refuse(frame, 'agent_capacity_exhausted', offeredAt);
     const call: LiveCall = {
       key: keyOf(frame), callId: frame.call_id, frame, phase: 'preparing', decision: Promise.resolve(declineFor(frame, 'preparation_failed')),
-      stop: new AbortController(), usesCompanion: false,
+      stop: new AbortController(), usesCompanion: false, serverNow: () => budget.serverNow(),
     };
     this.call = call;
     call.decision = this.prepare(call, budget, offeredAt);
@@ -256,13 +257,15 @@ export class LineHolder extends EventEmitter<LineHolderEvents> {
       if (!link) throw new Fault('agent_unavailable');
       await within(this.deps.store.upsertCall(record(this.bindingId, call.callId, offeredAt, { state: 'offered' })))
         .catch(error => { throw error instanceof Fault ? error : new Fault('journal_unavailable'); });
-      call.roomCreate = this.deps.rooms.createRoom(call.callId, frame.resource_expires_at).then(name => (call.room = name));
+      call.roomCreate = this.deps.rooms.createRoom(call.callId, frame.resource_expires_at, call.serverNow).then(name => (call.room = name));
       const room = await within(call.roomCreate);
       const [agent, bridge] = await Promise.all([
         this.deps.rooms.agentGrant(room, frame.resource_expires_at),
         this.deps.rooms.bridgeGrant(room, call.callId, frame.resource_expires_at),
       ]);
+      const currentBinding = await within(this.deps.store.getBinding(this.bindingId));
       call.voice = this.deps.voice.start({
+        voiceChoice: currentBinding?.voiceChoice,
         callId: call.callId, livekitUrl: this.deps.rooms.livekitUrl, agentToken: agent.token, bridgeIdentity: bridge.identity,
         greeting: greetingFor(link.nomiName ?? this.deps.binding.nomiName), reply: this.replyFor(call, link),
         companionGender: this.companionGender(link),
@@ -337,10 +340,10 @@ export class LineHolder extends EventEmitter<LineHolderEvents> {
     void voice.ended.then(reason => this.finish(call, reason === 'voice_failed' || reason === 'voice_error' || reason === 'join_failed' ? 'failed' : 'ended', reason));
     const graceMs = this.deps.options?.expiryGraceMs ?? 5000;
     call.expiry = setTimeout(() => void this.finish(call, 'ended', 'resource_expired'),
-      Math.max(0, call.frame.resource_expires_at + graceMs - this.clock.wall()));
+      Math.max(0, call.frame.resource_expires_at + graceMs - call.serverNow()));
     call.expiry.unref?.();
     const warnAt = (call.endsAt ?? call.frame.resource_expires_at) - (this.deps.options?.expiryWarningMs ?? EXPIRY_WARNING_MS);
-    const warnIn = warnAt - this.clock.wall();
+    const warnIn = warnAt - call.serverNow();
     if (warnIn > 0) {
       call.warning = setTimeout(() => {
         // Only a call that is under way is warned: one never greeted has nobody to tell.

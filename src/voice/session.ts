@@ -25,6 +25,7 @@ import { GENDER_VOICES, voiceFor, type CompanionGender } from './voices.js';
  */
 
 export interface VoiceCallSpec {
+  voiceChoice?: string | null;
   callId: string;
   livekitUrl: string;
   /** The agent's own token for the call's room. */
@@ -127,7 +128,7 @@ export class LiveKitVoice implements VoiceRunner {
   }
 
   start(spec: VoiceCallSpec): VoiceCall {
-    const callVoice = this.voiceFor(spec.companionGender);
+    const callVoice = this.voiceFor(spec.companionGender, spec.voiceChoice);
     // A cue is due seconds into a turn at the earliest, so lines started now are ready for this call's first turn.
     this.lines.prepare(callVoice, PREPARED_LINES);
     const lines: LinesForCall = { couldBe: text => this.lines.couldBe(callVoice, text), play: text => this.lines.play(callVoice, text) };
@@ -135,8 +136,8 @@ export class LiveKitVoice implements VoiceRunner {
   }
 
   /** The voice a call with this companion speaks in. */
-  voiceFor(gender: string | null | undefined): string {
-    return voiceFor(gender, this.settings.ttsVoice, { ...GENDER_VOICES, ...this.settings.genderVoices });
+  voiceFor(gender: string | null | undefined, choice?: string | null): string {
+    return voiceFor(gender, this.settings.ttsVoice, { ...GENDER_VOICES, ...this.settings.genderVoices }, choice);
   }
 }
 

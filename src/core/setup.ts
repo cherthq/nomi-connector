@@ -1,3 +1,4 @@
+import { isVoiceChoice } from '../voice/voices.js';
 import { randomInt, timingSafeEqual } from 'node:crypto';
 import {
   ChertError, last4, normalizePhone, type Allowance, type ChertControl, type Line, type LoginPoll, type LoginStart, type Onboarding,
@@ -173,6 +174,7 @@ export interface SetupView {
   /** A sentence to show once, for example why a sign-in was refused. */
   notice: string | null;
   voice: boolean;
+  voiceChoice: string | null;
   signIn: { userCode: string; url: string; expiresAt: Date; intervalMs: number } | null;
   /** A trial line request waiting for the phone verification on Chert's own page. */
   trial: { verificationUrl: string; expiresAt: Date | null } | null;
@@ -861,7 +863,8 @@ export class SetupService {
   }
 
   /** Step 4, or a fix after the Nomi went missing: the Nomi that answers. It must be in the account's list now. */
-  async chooseNomi(session: SetupSession, nomiId: string): Promise<void> {
+  async chooseNomi(session: SetupSession, nomiId: string, voiceChoice?: string): Promise<void> {
+    if (voiceChoice !== undefined && voiceChoice !== 'automatic' && !isVoiceChoice(voiceChoice)) throw new SetupError('voice_invalid', 'Choose a voice from the list.');
     if (!UUID.test(nomiId)) throw new SetupError('nomi_unknown', SAY.nomiNotInAccount);
     await this.locks.run(`binding:${session.bindingId}`, async () => {
       const binding = await this.bindingFor(session, ['setup', 'ready', 'needs_attention']);
@@ -869,10 +872,20 @@ export class SetupService {
       this.requireProof(session, binding);
       const nomi = (await this.nomiList(binding.id, true)).find(n => n.uuid.toLowerCase() === nomiId.toLowerCase());
       if (!nomi) throw new SetupError('nomi_not_in_account', SAY.nomiNotInAccount);
-      await this.deps.store.updateBinding(binding.id, { nomiId: nomi.uuid, nomiName: nomi.name });
+      await this.deps.store.updateBinding(binding.id, { nomiId: nomi.uuid, nomiName: nomi.name, ...(voiceChoice !== undefined ? { voiceChoice: voiceChoice === 'automatic' ? null : voiceChoice } : {}) });
       if (binding.state === 'needs_attention' && (binding.reason === 'nomi_missing' || binding.reason === 'nomi_key_invalid')) await this.backToReady(binding);
       this.deps.log.info('setup_nomi_chosen', { binding_id: binding.id, nomi_id: nomi.uuid });
       if (binding.state !== 'setup' && binding.nomiId !== nomi.uuid) await this.notifyOwner({ ...binding, nomiName: nomi.name }, 'nomi');
+    });
+  }
+
+  /** Save only a listed voice, under the same session and paired-phone proof as other settings. */
+  async chooseVoice(session: SetupSession, choice: string): Promise<void> {
+    if (choice !== 'automatic' && !isVoiceChoice(choice)) throw new SetupError('voice_invalid', 'Choose a voice from the list.');
+    await this.locks.run(`binding:${session.bindingId}`, async () => {
+      const binding = await this.bindingFor(session, ['setup', 'ready', 'needs_attention']);
+      this.requireProof(session, binding);
+      await this.deps.store.updateBinding(binding.id, { voiceChoice: choice === 'automatic' ? null : choice });
     });
   }
 
@@ -1244,7 +1257,7 @@ export class SetupService {
   /** Everything a page shows for this session, or the start page without one. */
   async view(session: SetupSession | undefined, options: { limits?: boolean } = {}): Promise<SetupView> {
     const view: SetupView = {
-      step: 'start', notice: null, voice: this.voice, signIn: null, trial: null, lineNumber: null, ownerLast4: null, nomi: null,
+      step: 'start', notice: null, voice: this.voice, voiceChoice: null, signIn: null, trial: null, lineNumber: null, ownerLast4: null, nomi: null,
       pairing: { active: false, expiresAt: null }, state: null, reason: null, calls: this.voice ? 'unavailable' : 'off', loginExpiresAt: null, limits: null,
       limited: false,
     };
@@ -1254,6 +1267,7 @@ export class SetupService {
     view.notice = this.notices.get(session.id) ?? null;
     view.state = binding.state;
     view.reason = binding.reason;
+    view.voiceChoice = binding.voiceChoice;
     view.lineNumber = binding.lineNumber;
     view.ownerLast4 = binding.ownerLast4;
     view.nomi = binding.nomiId ? { id: binding.nomiId, name: binding.nomiName ?? 'Your Nomi' } : null;

@@ -13,6 +13,11 @@ function contract(name: string, make: () => Promise<Store>) {
     it('creates a binding in setup, patches it and lists by state', async () => {
       const binding = await store.createBinding();
       expect(binding.state).toBe('setup');
+      expect(binding.voiceChoice).toBeNull();
+      await store.updateBinding(binding.id, { voiceChoice: 'ash' });
+      expect((await store.getBinding(binding.id))!.voiceChoice).toBe('ash');
+      await store.updateBinding(binding.id, { voiceChoice: null });
+      expect((await store.getBinding(binding.id))!.voiceChoice).toBeNull();
       const ready = await store.updateBinding(binding.id, {
         state: 'ready', ownerLast4: '4567', connectorScope: { binding_id: 'b1', connection_generation: 3 }, messagesSince: new Date('2026-11-30T10:00:00Z'),
       });

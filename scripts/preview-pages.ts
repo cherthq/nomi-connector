@@ -38,7 +38,7 @@ const TRIAL: Limits = { plan: 'trial', trial: true, minutesLeft: null, dailyMinu
 const SHARED: Limits = { plan: 'shared', trial: false, minutesLeft: 42, dailyMinutes: 60, trialMinutesLeft: null, trialEndsAt: null };
 
 const view = (patch: Partial<SetupView>): SetupView => ({
-  step: 'start', notice: null, voice: true, signIn: null, trial: null, lineNumber: null, ownerLast4: null, nomi: null,
+  step: 'start', notice: null, voice: true, voiceChoice: null, signIn: null, trial: null, lineNumber: null, ownerLast4: null, nomi: null,
   pairing: { active: false, expiresAt: null }, state: null, reason: null, calls: 'unavailable', loginExpiresAt: null, limits: null,
   ...patch,
 });
@@ -137,7 +137,7 @@ function render(pages: typeof PagesModule, sample: Sample, nonce: string, theme:
 
 /** The app's policy, without frame-ancestors, so the gallery can frame the pages. */
 const policy = (nonce: string) => [
-  "default-src 'none'", `script-src 'nonce-${nonce}'`, `style-src 'nonce-${nonce}'`, "img-src 'self'", "connect-src 'self'",
+  "default-src 'none'", `script-src 'nonce-${nonce}'`, `style-src 'nonce-${nonce}'`, "img-src 'self'", "connect-src 'self'", "media-src 'self'",
   "form-action 'self'", "base-uri 'none'",
 ].join('; ');
 

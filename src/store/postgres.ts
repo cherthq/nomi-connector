@@ -106,11 +106,12 @@ const MIGRATIONS: { version: number; sql: string }[] = [
     // When a setup session proved the paired phone. A session that signed in again to a paired binding starts without.
     sql: 'alter table setup_sessions add column if not exists phone_verified_at timestamptz',
   },
+  { version: 6, sql: 'alter table bindings add column if not exists voice_choice text' },
 ];
 
 const BINDING_COLUMNS: Record<keyof BindingPatch, string> = {
   state: 'state', reason: 'reason', chertProjectId: 'chert_project_id', chertLineId: 'chert_line_id', lineNumber: 'line_number',
-  ownerLast4: 'owner_last4', nomiId: 'nomi_id', nomiName: 'nomi_name', chertLoginExpiresAt: 'chert_login_expires_at',
+  ownerLast4: 'owner_last4', nomiId: 'nomi_id', nomiName: 'nomi_name', voiceChoice: 'voice_choice', chertLoginExpiresAt: 'chert_login_expires_at',
   connectorBindingId: 'connector_binding_id', connectorScope: 'connector_scope', messagesSince: 'messages_since',
 };
 const INBOUND_COLUMNS: Record<keyof InboundPatch, string> = {
@@ -129,7 +130,7 @@ function toBinding(row: Row): Binding {
     id: row.id as string, state: row.state as BindingState, reason: (row.reason as Binding['reason']) ?? null,
     chertProjectId: (row.chert_project_id as string) ?? null, chertLineId: (row.chert_line_id as string) ?? null,
     lineNumber: (row.line_number as string) ?? null, ownerLast4: (row.owner_last4 as string) ?? null,
-    nomiId: (row.nomi_id as string) ?? null, nomiName: (row.nomi_name as string) ?? null,
+    nomiId: (row.nomi_id as string) ?? null, nomiName: (row.nomi_name as string) ?? null, voiceChoice: (row.voice_choice as string) ?? null,
     chertLoginExpiresAt: date(row.chert_login_expires_at), connectorBindingId: (row.connector_binding_id as string) ?? null,
     connectorScope: (row.connector_scope as Record<string, unknown>) ?? null, messagesSince: date(row.messages_since),
     createdAt: new Date(row.created_at as string), updatedAt: new Date(row.updated_at as string),

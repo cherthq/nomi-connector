@@ -21,7 +21,15 @@ export function genderOf(value: string | null | undefined): CompanionGender | un
   return undefined;
 }
 
-export function voiceFor(gender: string | null | undefined, fallback: string, voices: Partial<Record<CompanionGender, string>> = GENDER_VOICES): string {
+export function voiceFor(gender: string | null | undefined, fallback: string, voices: Partial<Record<CompanionGender, string>> = GENDER_VOICES, choice?: string | null): string {
+  if (isVoiceChoice(choice)) return choice;
   const known = genderOf(gender);
   return (known && voices[known]) || fallback;
+}
+
+/** Explicit choices are separate from Automatic, which preserves the existing gender/default selection. */
+export const VOICE_CHOICES = ['coral', 'ash', 'alloy'] as const;
+export type VoiceChoice = typeof VOICE_CHOICES[number];
+export function isVoiceChoice(value: unknown): value is VoiceChoice {
+  return typeof value === 'string' && (VOICE_CHOICES as readonly string[]).includes(value);
 }

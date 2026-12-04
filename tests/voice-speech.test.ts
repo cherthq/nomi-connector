@@ -380,3 +380,10 @@ describe('the text to speech node of a call', () => {
     expect(said).toEqual(['One sec.', 'One sec. Then more.']);
   });
 });
+
+it('uses an explicit allowed voice instead of gender and keeps Automatic or invalid saved values compatible', () => {
+  expect(voiceFor('Female', 'coral', GENDER_VOICES, 'ash')).toBe('ash');
+  expect(voiceFor('Male', 'coral', GENDER_VOICES, 'alloy')).toBe('alloy');
+  expect(voiceFor('Female', 'coral', GENDER_VOICES, null)).toBe('coral');
+  expect(voiceFor('Male', 'coral', GENDER_VOICES, 'unknown')).toBe('ash');
+});
