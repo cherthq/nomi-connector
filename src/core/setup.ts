@@ -224,7 +224,7 @@ export interface OperatorSummary {
 
 export interface SetupHooks {
   /** A binding changed state (ready, disconnected, fixed): the supervisor starts or stops its work. */
-  bindingChanged(id: string): void;
+  bindingChanged(id: string): void | Promise<void>;
 }
 
 export interface SetupDeps {
@@ -1288,7 +1288,7 @@ export class SetupService {
       if (!binding) return;
       if (binding.state !== 'disconnected') await store.updateBinding(bindingId, { state: 'disconnected', reason: null });
       try {
-        hooks.bindingChanged(bindingId);
+        await hooks.bindingChanged(bindingId);
       } catch (error) {
         log.error('setup_binding_changed_hook_failed', { binding_id: bindingId, error });
       }

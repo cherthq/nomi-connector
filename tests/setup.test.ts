@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   PAIRING_ALPHABET, PAIRING_TTL_MS, SAY, SetupError, SetupService, STATUS_SESSION_MS, TRIAL_POLL_MS, TRIAL_SAY, pairingCandidates,
 } from '../src/core/setup.js';
@@ -405,6 +405,28 @@ describe('fixes and disconnect', () => {
       expect(await store.getSecret(session.bindingId, name)).toBeUndefined();
     }
     expect((await h.setup.view((await store.getSetupSession(session.id))!)).step).toBe('disconnected');
+  });
+
+  it('waits for transient messaging cleanup before revoking its authorization', async () => {
+    let release: (() => void) | undefined;
+    let blocking = false;
+    let hookStarted = false;
+    const h = harness({ voice: true, hooks: { bindingChanged: async () => {
+      if (!blocking) return;
+      hookStarted = true;
+      await new Promise<void>(resolve => { release = resolve; });
+    } } });
+    const session = await ready(h);
+    blocking = true;
+    const pending = h.setup.disconnect(session.bindingId);
+    await vi.waitFor(() => expect(hookStarted).toBe(true));
+    expect((await h.store.getBinding(session.bindingId))!.state).toBe('disconnected');
+    expect(h.chert.find('POST', '/api/v1/connectors', 'revoke')).toHaveLength(0);
+    expect(await h.store.getSecret(session.bindingId, 'chert_api_key')).toBeDefined();
+    release!();
+    await pending;
+    expect(h.chert.find('POST', '/api/v1/connectors', 'revoke')).toHaveLength(1);
+    expect(await h.store.getSecret(session.bindingId, 'chert_api_key')).toBeUndefined();
   });
 
   it('still disconnects when the revoke fails', async () => {

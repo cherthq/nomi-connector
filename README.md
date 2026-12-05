@@ -257,3 +257,30 @@ needed to retry on the cleanup sweep. The grant is removed after Chert confirms 
 Rollback: switch off new entry with `CHERT_SIMPLE_SIGNUP=0`, but retain a connector release
 that understands both credential modes and keep the Chert renewal/request endpoints live.
 Do not roll back to an older binary after users have created renewable authorizations.
+
+### Shared-line typing and standard reactions
+
+The connector checks the assigned line's messaging capabilities before starting typing for an active text answer.
+Qualified free/trial and shared lines use the same project key or managed Nomi authorization as ordinary texting.
+No additional key, chat ID or signup step is needed. Texts queued behind a call do not start typing.
+
+Typing refreshes only while the answer is active, at most once every five seconds and for at most 35 seconds.
+Each capability/typing attempt is bounded to ten seconds. Reply submission, errors, disconnect and graceful shutdown
+end local refreshes and attempt a final stop after any pending request. Disconnect and graceful shutdown wait at most
+20 seconds for the pending request plus final stop; call shutdown starts immediately. Typing failures never retry a
+Nomi turn or hold up a text reply.
+The client sends a per-answer typing ID and increasing sequence so Chert can reject stale updates after a stop.
+A timed-out start may still be applied remotely after a stop; the client cannot undo a provider request whose answer
+was lost. A process crash cannot send a final stop. The line's provider expiry behavior must be physically qualified before
+Chert advertises typing support. Successful HTTP acceptance does not prove that the recipient saw dots.
+
+`ChertControl.reactToSharedMessage` exposes explicit add/remove for love, like, dislike, laugh, emphasize and question,
+including message-part targeting and a required idempotency key. It uses the same authorization as typing. Nomi does
+not choose or send reactions automatically. Incoming reactions are not forwarded into Nomi's conversation.
+
+Release dependency: deploy the matching Chert shared-action APIs, Nomi gateway permissions and provider support,
+then qualify and enable the intended lines before releasing this connector. The Chert capability response is the
+operational switch; unsupported or disabled lines keep their current text and call behavior. This source change
+is not deployed and does not establish physical typing or reaction acceptance. No Nomi database migration or Mac
+worker installation is introduced by this connector change; line-specific provider prerequisites belong to the
+matching Chert release.
