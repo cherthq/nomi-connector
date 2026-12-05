@@ -124,7 +124,7 @@ export class Supervisor {
   /** A setup can pair once a code was issued for a phone: it has a project, a line, the phone's last four and a Chert key. */
   private async canPair(binding: Binding): Promise<boolean> {
     if (!binding.chertProjectId || !binding.chertLineId || !binding.ownerLast4) return false;
-    return (await this.deps.store.getSecret(binding.id, 'chert_api_key')) !== undefined;
+    return (await this.deps.store.getSecret(binding.id, 'chert_grant')) !== undefined || (await this.deps.store.getSecret(binding.id, 'chert_api_key')) !== undefined;
   }
 
   /** Stops every loop and closes every relay socket at once (SIGTERM). */

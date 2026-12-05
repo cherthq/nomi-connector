@@ -86,6 +86,17 @@ export class FakeChert {
 
   private route(call: Recorded): Response {
     const key = `${call.method} ${call.path}`;
+    if(key==='POST /api/v1/nomi/logins')return ok({device_code:TOKENS.device,user_code:'ABCD-EFGH',verification_url:`${this.origin}/connect/nomi`,verification_url_complete:`${this.origin}/connect/nomi?code=ABCD-EFGH&request=${PROJECT}`,expires_in:1800,interval:2});
+    if(key==='POST /api/v1/nomi/token'||key==='POST /api/v1/nomi/refresh') {
+      if(this.login==='pending')return ok({status:'pending'},202);
+      if(this.login==='expired')return refusal(401,'nomi_invalid');
+      return ok({status:'approved',authorization:'nomi',access_token:'fna_'+'a'.repeat(43),refresh_token:'fnr_'+'r'.repeat(43),project:{id:PROJECT,name:'Nomi'},line_id:LINE,owner_phone:OWNER_PHONE,expires_in:900});
+    }
+    if(key==='POST /api/v1/nomi/revoke')return ok({revoked:true});
+    if(key==='POST /api/v1/nomi/request') {
+      if(call.body.body?.action==='adopt')return ok({adopted:true});
+      return this.route({...call,method:call.body.method,path:call.body.path,body:call.body.body,idempotency:call.body.idempotency_key??null,project:PROJECT,auth:`Bearer ${call.body.path==='/api/v1/shared-messages'?TOKENS.apiKey:TOKENS.login}`});
+    }
     if (key === 'POST /api/v1/cli/logins') {
       return ok({ device_code: TOKENS.device, user_code: 'ABCD-EFGH', verification_url: `${this.origin}/cli/login`,
         verification_url_complete: `${this.origin}/cli/login?code=ABCD-EFGH`, expires_in: 600, interval: 5 });
@@ -208,10 +219,10 @@ export function harness(options: { voice?: boolean; publicOrigin?: string; opera
   const config = makeConfig(options);
   const sealer = new Sealer(new Map([[1, Buffer.alloc(32, 7)]]));
   const store = new MemoryStore();
-  const secrets = new Secrets(store, sealer);
   const chert = new FakeChert();
   const nomi = new FakeNomi();
   const control = new ChertControl(CHERT_ORIGIN, chert.fetch);
+  const secrets = new Secrets(store, sealer,control);
   const logs: string[] = [];
   const log = createLogger(line => logs.push(line));
   const changed: string[] = [];

@@ -69,6 +69,11 @@ interface Sample {
 }
 
 const SAMPLES: Sample[] = [
+  {id:'simple-start',label:'Simple signup',view:view({simpleSignup:true})},
+  {id:'simple-nomi',label:'Simple: Nomi key',view:setup({step:'nomi_key',managedAuthorization:true,ownerLast4:LAST4})},
+  {id:'simple-choose',label:'Simple: choose Nomi',view:setup({step:'choose',managedAuthorization:true,ownerLast4:LAST4}),nomis:NOMIS},
+  {id:'simple-status',label:'Simple: connected',view:status({managedAuthorization:true,loginExpiresAt:null})},
+  {id:'simple-reconnect',label:'Simple: reconnect',view:status({managedAuthorization:true,loginExpiresAt:null,state:'needs_attention',reason:'chert_key_invalid',calls:'unavailable'})},
   { id: 'start', label: 'Start', view: view({}) },
   { id: 'start-texts', label: 'Start, texts only', view: view({ voice: false }) },
   { id: 'start-notice', label: 'Start with a notice', view: view({ notice: 'The sign-in code ran out. Sign in again for a new one.' }) },

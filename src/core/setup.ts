@@ -3,6 +3,7 @@ import { randomInt, timingSafeEqual } from 'node:crypto';
 import {
   ChertError, last4, normalizePhone, type Allowance, type ChertControl, type Line, type LoginPoll, type LoginStart, type Onboarding,
   type SharedMessage,
+  type NomiGrant,
 } from '../chert/control.js';
 import { voiceAvailable, type Config } from '../config.js';
 import type { Logger } from '../log.js';
@@ -170,6 +171,8 @@ export interface Limits {
 
 /** What the pages need. No credential, no phone number beyond its last four digits. */
 export interface SetupView {
+  simpleSignup?:boolean;
+  managedAuthorization?:boolean;
   step: SetupStep;
   /** A sentence to show once, for example why a sign-in was refused. */
   notice: string | null;
@@ -237,7 +240,7 @@ export interface SetupDeps {
 }
 
 /** A device login waiting for approval, sealed into the setup session. */
-interface PendingLogin { d: string; u: string; v: string; e: number; i: number }
+interface PendingLogin { d: string; u: string; v: string; e: number; i: number; n?:boolean }
 
 /**
  * A trial line request, sealed into the setup session so a reload resumes it. `n` counts requests (an ended one is
@@ -369,7 +372,7 @@ export class SetupService {
   async startSignIn(current: SetupSession | undefined): Promise<SetupSession> {
     let login: LoginStart;
     try {
-      login = await this.deps.control.startLogin(DEVICE_NAME);
+      login = await this.deps.control.startLogin(DEVICE_NAME,Boolean(this.deps.config.simpleSignup));
     } catch (error) {
       this.deps.log.warn('setup_signin_start_failed', { kind: error instanceof ChertError ? error.kind : 'error' });
       throw new SetupError('signin_unavailable', error instanceof ChertError && error.kind === 'rate_limited' ? SAY.chertBusy : SAY.chertUnreachable, 503);
@@ -383,6 +386,7 @@ export class SetupService {
     }
     const pending: PendingLogin = {
       d: login.deviceCode, u: login.userCode, v: login.verificationUrlComplete, e: this.now() + login.expiresIn * 1000, i: login.interval,
+      n:Boolean(this.deps.config.simpleSignup),
     };
     session = await this.deps.store.updateSetupSession(session.id, {
       deviceCodeSealed: this.deps.sealer.seal(JSON.stringify(pending), this.loginAad(session)),
@@ -413,7 +417,7 @@ export class SetupService {
       this.lastPoll.set(session.id, now);
       let result: LoginPoll;
       try {
-        result = await this.deps.control.pollLogin(pending.d);
+        result = await this.deps.control.pollLogin(pending.d,pending.n===true);
       } catch (error) {
         await this.clearPending(session);
         this.deps.log.warn('setup_signin_poll_failed', { session_id: session.id, kind: error instanceof ChertError ? error.kind : 'error' });
@@ -426,10 +430,54 @@ export class SetupService {
         this.notices.set(session.id, SAY.signInExpired);
         return { status: 'expired' };
       }
-      const approved = await this.approve(session, result.accessToken, result.projectId, result.expiresIn);
+      const approved = result.grant?await this.approveGrant(session,result.grant):await this.approve(session, result.accessToken, result.projectId, result.expiresIn);
       // The session read above still shows the spent device code: hand back the stored one.
       if (approved.status !== 'approved') return approved;
       return { status: 'approved', session: (await this.deps.store.getSetupSession(approved.session.id)) ?? approved.session };
+    });
+  }
+
+  /** The dedicated Chert grant includes server-verified phone proof, never a browser assertion. */
+  private async approveGrant(session:SetupSession,g:NomiGrant):Promise<SignInPoll> {
+    return this.locks.run(`project:${g.projectId}`,async()=>{
+    const {store,control,secrets,hooks}=this.deps;
+    if(!MANAGER_ROLES.has((await control.whoami(g.access,g.projectId)).role))return this.refuse(session,SAY.role);
+    const line=(await control.lines(g.access,g.projectId)).find(l=>l.id===g.lineId);
+    if(!line)return this.refuse(session,SAY.chertUnreachable);
+    const existing=(await store.listBindings(['ready','needs_attention'])).find(b=>b.chertProjectId===g.projectId);
+    if(existing&&(existing.chertLineId!==g.lineId||await secrets.get(existing.id,'owner_phone')!==g.phone)) {
+      await control.revokeGrant(g.refresh);
+      return this.refuse(session,'Use the phone already paired with this Nomi connection.');
+    }
+    let target=session;
+    if(existing&&existing.id!==session.bindingId) {
+      target=await store.createSetupSession(existing.id,new Date(this.now()+STATUS_SESSION_MS));
+      await this.retire(session);
+    }
+    for(const other of await store.listBindings(['setup'])) {
+      if(other.id!==target.bindingId&&other.chertProjectId===g.projectId)await this.abandon(other.id);
+    }
+    await this.locks.run(`binding:${target.bindingId}`,async()=>{
+      const b=await store.getBinding(target.bindingId);
+      if(!b||b.state==='disconnected')throw new SetupError('session_ended',SAY.sessionEnded,401);
+      if(existing?.connectorBindingId) {
+        const connection=await secrets.get(existing.id,'connector_connection');
+        if(!connection)throw new SetupError('connection_missing','Reconnect calls before changing this authorization.',409);
+        await control.adoptGrant(g.access,existing.connectorBindingId,connection);
+      }
+      const previous=await secrets.get(target.bindingId,'chert_grant');
+      await secrets.set(target.bindingId,'chert_grant',JSON.stringify(g));
+      await secrets.set(target.bindingId,'owner_phone',g.phone);
+      await store.updateBinding(target.bindingId,{chertProjectId:g.projectId,chertLineId:g.lineId,lineNumber:line.phone_number??line.display_name??null,ownerLast4:last4(g.phone),chertLoginExpiresAt:null});
+      if(existing&&['chert_key_invalid','chert_login_expired'].includes(existing.reason??'')) {
+        const calls=this.voice?await this.holdLine((await store.getBinding(target.bindingId))!,new Set()):{patch:{},reason:null};
+        await store.updateBinding(target.bindingId,{...calls.patch,state:'ready',reason:calls.reason});
+      }
+      await store.updateSetupSession(target.id,{phoneVerifiedAt:new Date(this.now()),expiresAt:new Date(this.now()+(existing?STATUS_SESSION_MS:SETUP_IDLE_MS))});
+      if(previous)await control.revokeGrant((JSON.parse(previous) as NomiGrant).refresh).catch(()=>{this.deps.log.warn('setup_previous_grant_revoke_failed',{binding_id:target.bindingId});});
+      hooks.bindingChanged(target.bindingId);
+    });
+    return {status:'approved',session:(await store.getSetupSession(target.id))!};
     });
   }
 
@@ -561,6 +609,8 @@ export class SetupService {
       const binding = await this.deps.store.getBinding(bindingId);
       if (!binding || binding.state !== 'setup') return;
       await this.deps.store.updateBinding(bindingId, { state: 'disconnected', reason: null });
+      const grant=await this.deps.secrets.get(bindingId,'chert_grant');
+      if(grant)await this.deps.control.revokeGrant((JSON.parse(grant) as NomiGrant).refresh);
       await this.deps.store.clearSecrets(bindingId);
       this.deps.hooks.bindingChanged(bindingId);
       this.deps.log.info('setup_abandoned', { binding_id: bindingId });
@@ -574,7 +624,11 @@ export class SetupService {
   async sweepAbandoned(maxAgeMs = ABANDONED_SETUP_MS, unapprovedMs = UNAPPROVED_SETUP_MS): Promise<number> {
     const stale = (await this.deps.store.listBindings(['setup']))
       .filter(b => this.now() - b.updatedAt.getTime() >= (b.chertProjectId ? maxAgeMs : unapprovedMs));
-    for (const binding of stale) await this.abandon(binding.id);
+    for (const binding of stale) await this.abandon(binding.id).catch(()=>this.deps.log.warn('setup_abandon_retry',{binding_id:binding.id}));
+    // A failed revocation keeps its sealed grant until the next sweep, including across restarts.
+    for(const binding of await this.deps.store.listBindings(['disconnected'])) {
+      if(await this.has(binding.id,'chert_grant'))await this.disconnect(binding.id).catch(()=>this.deps.log.warn('setup_disconnect_retry',{binding_id:binding.id}));
+    }
     return stale.length;
   }
 
@@ -742,6 +796,7 @@ export class SetupService {
    * read this same project, so it moves nothing to anyone else. The owner is told either way.
    */
   async setChertApiKey(session: SetupSession, raw: string): Promise<void> {
+    if(await this.has(session.bindingId,'chert_grant'))throw new SetupError('wrong_step','Reconnect with Chert to renew this connection.',409);
     const key = raw.trim();
     if (!CHERT_API_KEY.test(key)) throw new SetupError('chert_key_format', SAY.chertKeyFormat);
     await this.locks.run(`binding:${session.bindingId}`, async () => {
@@ -873,6 +928,11 @@ export class SetupService {
       const nomi = (await this.nomiList(binding.id, true)).find(n => n.uuid.toLowerCase() === nomiId.toLowerCase());
       if (!nomi) throw new SetupError('nomi_not_in_account', SAY.nomiNotInAccount);
       await this.deps.store.updateBinding(binding.id, { nomiId: nomi.uuid, nomiName: nomi.name, ...(voiceChoice !== undefined ? { voiceChoice: voiceChoice === 'automatic' ? null : voiceChoice } : {}) });
+      if(binding.state==='setup'&&await this.has(binding.id,'chert_grant')) {
+        const current=await this.deps.store.getSetupSession(session.id);
+        if(!current?.phoneVerifiedAt)throw new SetupError('phone_unproven',SAY.phoneUnproven,409);
+        await this.finalize((await this.deps.store.getBinding(binding.id))!,new Date(this.now()));
+      }
       if (binding.state === 'needs_attention' && (binding.reason === 'nomi_missing' || binding.reason === 'nomi_key_invalid')) await this.backToReady(binding);
       this.deps.log.info('setup_nomi_chosen', { binding_id: binding.id, nomi_id: nomi.uuid });
       if (binding.state !== 'setup' && binding.nomiId !== nomi.uuid) await this.notifyOwner({ ...binding, nomiName: nomi.name }, 'nomi');
@@ -1232,7 +1292,7 @@ export class SetupService {
       } catch (error) {
         log.error('setup_binding_changed_hook_failed', { binding_id: bindingId, error });
       }
-      const login = await this.secret(bindingId, 'chert_login');
+      const login = await this.secret(bindingId, 'chert_login').catch(()=>undefined);
       if (login && binding.connectorBindingId && binding.chertProjectId) {
         await this.revokeQuietly(login, binding.chertProjectId, binding.connectorBindingId, bindingId);
       }
@@ -1245,7 +1305,9 @@ export class SetupService {
         }
       }
       // The owner hears of it while the line and the key to text them are still here; a setup never paired has no owner.
-      await this.notifyOwner(binding, 'disconnected');
+      await this.notifyOwner(binding, 'disconnected').catch(()=>log.warn('setup_disconnect_notice_failed',{binding_id:bindingId}));
+      const grant=await this.deps.secrets.get(bindingId,'chert_grant');
+      if(grant)await this.deps.control.revokeGrant((JSON.parse(grant) as NomiGrant).refresh);
       await store.clearSecrets(bindingId);
       this.nomiCache.delete(bindingId);
       this.allowanceCache.delete(bindingId);
@@ -1257,6 +1319,7 @@ export class SetupService {
   /** Everything a page shows for this session, or the start page without one. */
   async view(session: SetupSession | undefined, options: { limits?: boolean } = {}): Promise<SetupView> {
     const view: SetupView = {
+      simpleSignup:Boolean(this.deps.config.simpleSignup),
       step: 'start', notice: null, voice: this.voice, voiceChoice: null, signIn: null, trial: null, lineNumber: null, ownerLast4: null, nomi: null,
       pairing: { active: false, expiresAt: null }, state: null, reason: null, calls: this.voice ? 'unavailable' : 'off', loginExpiresAt: null, limits: null,
       limited: false,
@@ -1264,6 +1327,7 @@ export class SetupService {
     if (!session) return view;
     const binding = await this.deps.store.getBinding(session.bindingId);
     if (!binding) return view;
+    view.managedAuthorization=await this.has(binding.id,'chert_grant');
     view.notice = this.notices.get(session.id) ?? null;
     view.state = binding.state;
     view.reason = binding.reason;
@@ -1380,6 +1444,7 @@ export class SetupService {
   }
 
   private async has(bindingId: string, name: SecretName): Promise<boolean> {
+    if((name==='chert_login'||name==='chert_api_key')&&await this.deps.store.getSecret(bindingId,'chert_grant')!==undefined)return true;
     return (await this.deps.store.getSecret(bindingId, name)) !== undefined;
   }
 

@@ -57,8 +57,8 @@ export async function startService(config: Config, log: Logger, overrides: Servi
   await store.migrate();
   const uncertain = await recoverInterrupted(store, log);
 
-  const secrets = new Secrets(store, sealer);
-  const control = new ChertControl(config.chertOrigin);
+  const control = new ChertControl(config.chertOrigin,undefined,config.nomiClientSecret);
+  const secrets = new Secrets(store, sealer,control);
   const companions = new Companions();
   const nomiClient = (apiKey: string) => new NomiClient({ apiKey, origin: config.nomiOrigin });
   const nomiFor = async (binding: Pick<Binding, 'id' | 'nomiId' | 'nomiName'>): Promise<NomiHandle | undefined> => {

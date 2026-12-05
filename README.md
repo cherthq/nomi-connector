@@ -239,3 +239,21 @@ Replays begin only after deployment and SDK load; blockers or privacy settings c
 They show observable behavior, not a person's reason for leaving. No historical sessions are backfilled.
 Disabling both environment variables and redeploying stops new recordings. No database migration,
 Chert platform update or per-Mac worker installation is required.
+
+### Signup without a Chert API key
+
+Set `CHERT_SIMPLE_SIGNUP=1` only after deploying Chert's Nomi authorization endpoints,
+with the same confidential `CHERT_NOMI_CLIENT_SECRET` on both services. `CHERT_ORIGIN`
+must match Chert's configured Nomi approval origin. Users sign in or create an account,
+verify their phone once, then provide their Nomi API key and choose a companion and voice.
+No paid plan is started automatically; existing trial eligibility and capacity limits apply.
+
+Existing API-key connections keep working. New authorizations use sealed, automatically
+renewed credentials restricted to the verified phone and line. Revoked authorizations never
+fall back to an old API key. Reconnecting an existing Nomi requires the same verified phone.
+Disconnect stops work immediately; a failed remote revocation retains only the stored state
+needed to retry on the cleanup sweep. The grant is removed after Chert confirms revocation.
+
+Rollback: switch off new entry with `CHERT_SIMPLE_SIGNUP=0`, but retain a connector release
+that understands both credential modes and keep the Chert renewal/request endpoints live.
+Do not roll back to an older binary after users have created renewable authorizations.
