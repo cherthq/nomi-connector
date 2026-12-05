@@ -1,3 +1,4 @@
+import { REPLAY_PATH, REPLAY_SDK } from './replay.js';
 import { type Analytics, type AnalyticsEvent } from '../analytics.js';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { getConnInfo } from '@hono/node-server/conninfo';
@@ -149,7 +150,7 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
     await next();
     const headers = c.res.headers;
     headers.set('Content-Security-Policy', [
-      "default-src 'none'", `script-src 'nonce-${nonce}'`, `style-src 'nonce-${nonce}'`, "img-src 'self'", "connect-src 'self'", "media-src 'self'",
+      "default-src 'none'", `script-src 'nonce-${nonce}'`, `style-src 'nonce-${nonce}'`, "img-src 'self'", `connect-src 'self'${config.replay ? " " + config.replay.host + " " + config.replay.host.replace(".i.posthog.com", "-assets.i.posthog.com") : ""}`, "media-src 'self'",
       "form-action 'self'", "base-uri 'none'", "frame-ancestors 'none'",
     ].join('; '));
     headers.set('X-Frame-Options', 'DENY');
@@ -187,6 +188,8 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
     return c.body(asset.bytes, 200, { 'Content-Type': asset.contentType, 'Cache-Control': ASSET_CACHE });
   });
 
+  app.get(REPLAY_PATH, c => config.replay ? c.body(REPLAY_SDK, 200, { 'Content-Type':'text/javascript', 'Cache-Control':ASSET_CACHE }) : c.notFound());
+
   app.get('/', async c => {
     if (c.req.query('analytics') === 'off') setCookie(c, optOutCookie, '1', { httpOnly: true, secure, sameSite: 'Lax', path: '/', maxAge: 30 * 86_400 });
     const measure = allowedAnalytics(c) && c.req.query('analytics') !== 'off';
@@ -208,7 +211,7 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
     if (session) writeCookie(c, session);
     else if (getCookie(c, cookieName) !== undefined) clearCookie(c);
     return c.html(renderPage({
-      publicOrigin: config.publicOrigin, analytics: measure,
+      publicOrigin: config.publicOrigin, analytics: measure, replay: measure ? config.replay : undefined,
       view, nonce: c.get('nonce'), csrf: session ? setup.csrfToken(session) : '', chertOrigin: config.chertOrigin, now: now(), nomis, nomisError,
     }));
   });
