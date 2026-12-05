@@ -214,3 +214,28 @@ and `cwd` for the Railway service, plus optional `npx` executable path. Run the 
 It opens a loopback-only dashboard with a Refresh button using the existing Railway CLI sign-in.
 No operator token is copied into the local HTML or returned to the browser. Keep the launcher
 running while using the dashboard. Refresh errors preserve the previous values and their timestamp.
+
+### Optional PostHog session replay
+
+Set `POSTHOG_PROJECT_TOKEN` to the public project token and `POSTHOG_HOST` to the project's
+US or EU ingestion origin. Leave both empty to disable replay. Enable session replay in that
+PostHog project. The pinned browser SDK and recorder are served by the connector; the CSP permits
+connections only to the configured regional ingestion and configuration hosts, with no remote scripts.
+
+Recordings show setup interactions, with `nomi_setup_step`, `nomi_setup_click`,
+`nomi_setup_submit` and `nomi_setup_result` events tagged `app=nomi-connector`.
+Filter recordings to the connector's configured public URL to separate them from other sites.
+There is no server SDK or account identification: browser IDs stay separate from account records.
+
+Inputs and page text are masked before transmission, except explicitly marked static headings and
+buttons. DOM attributes are allowlisted; links, values, metadata, nonces, companion images and Nomi
+choices are hidden. Console logs, network bodies and headers, canvas, exception capture and generic
+autocapture are disabled. Event properties are allowlisted and page URLs contain no query or fragment.
+The recorder respects the existing opt-out, Do Not Track and Global Privacy Control, and the setup
+page discloses recordings with an opt-out link. Existing PostHog project settings and retention are
+unchanged. The separate Chert sign-in window is not recorded by this integration.
+
+Replays begin only after deployment and SDK load; blockers or privacy settings can exclude sessions.
+They show observable behavior, not a person's reason for leaving. No historical sessions are backfilled.
+Disabling both environment variables and redeploying stops new recordings. No database migration,
+Chert platform update or per-Mac worker installation is required.

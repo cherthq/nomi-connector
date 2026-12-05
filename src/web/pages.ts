@@ -1,3 +1,4 @@
+import { replayScript, type ReplayConfig } from './replay.js';
 import { VOICE_CHOICES } from '../voice/voices.js';
 import { normalizePhone } from '../chert/control.js';
 import type { Limits, SetupView } from '../core/setup.js';
@@ -18,6 +19,7 @@ export interface PageInput {
   /** The session's form token; empty without a session. */
   csrf: string;
   analytics?: boolean;
+  replay?: ReplayConfig;
   chertOrigin: string;
   /** Configured public origin, never derived from request headers. */
   publicOrigin: string;
@@ -417,6 +419,7 @@ const SCRIPT = `
         let body = {};
         try { body = await res.json(); } catch (error) { body = {}; }
         for (const input of form.querySelectorAll('input[type="password"]')) input.value = '';
+        document.dispatchEvent(new CustomEvent('nomi-setup-result', {detail:{action:form.dataset.post,ok:res.ok && body.ok===true}}));
         if (!res.ok || body.ok !== true) {
           if (alert) alert.textContent = body.error || 'That did not work. Reload the page and try again.';
           for (const field of fields) field.setAttribute('aria-invalid', 'true');
@@ -425,6 +428,7 @@ const SCRIPT = `
         if (body.code) { showCode(body); return; }
         location.reload();
       } catch (error) {
+        document.dispatchEvent(new CustomEvent('nomi-setup-result', {detail:{action:form.dataset.post,ok:false}}));
         if (alert) alert.textContent = 'The connection dropped. Try again.';
       } finally {
         if (button) button.disabled = false;
@@ -517,9 +521,9 @@ function avatar(nomi: { id: string; name: string }, large = false): string {
 
 const alertSlot = '<p class="error" role="alert"></p>';
 const submit = (label: string, kind: 'primary' | 'secondary' | 'danger' = 'primary') =>
-  `<button type="submit" class="btn ${kind}">${esc(label)}</button>`;
+  `<button data-replay-public type="submit" class="btn ${kind}">${esc(label)}</button>`;
 const external = (href: string, label: string, kind: 'primary' | 'secondary' = 'primary', id = '') =>
-  `<a class="btn ${kind}"${id ? ` id="${id}"` : ''} href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(label)}${ICON.external}<span class="sr-only"> (opens a new tab)</span></a>`;
+  `<a class="btn ${kind}"${id ? ` id="${id}"` : ''} href="${esc(href)}" target="_blank" rel="noopener noreferrer"><span data-replay-public>${esc(label)}</span>${ICON.external}<span class="sr-only"> (opens a new tab)</span></a>`;
 
 /** A form posted by the script. With fields, the error shows under them; with a button alone, under the button. */
 function form(path: string, fields: string, actions: string): string {
@@ -649,7 +653,7 @@ function start(view: SetupView): string {
 
 function signIn(view: SetupView, now: Date): string {
   const s = view.signIn!;
-  return `${progress(view)}<h1>Approve on Chert</h1>
+  return `${progress(view)}<h1 data-replay-public>Approve on Chert</h1>
 <p class="lead">Open Chert and check that it shows this code:</p>
 <div class="codebox"><p class="code"><span class="sr-only">Sign-in code </span>${esc(s.userCode)}</p></div>
 <div class="actions">${external(s.url, 'Open Chert')}</div>
@@ -670,7 +674,7 @@ function trialFacts(view: SetupView): string {
 }
 
 function trialLine(view: SetupView): string {
-  return `${progress(view)}<h1>Get a free trial line</h1>
+  return `${progress(view)}<h1 data-replay-public>Get a free trial line</h1>
 <p class="lead">This Chert project has no line your Nomi can use yet. Get a free trial line for it here.</p>
 ${trialFacts(view)}
 ${form('/setup/trial-line', '', submit('Get a trial line'))}
@@ -679,33 +683,33 @@ ${accordion('Use another Chert project', `<p>To use another Chert project, sign 
 
 function trialVerify(view: SetupView): string {
   const t = view.trial!;
-  return `${progress(view)}<h1>Verify your phone on Chert</h1>
+  return `${progress(view)}<h1 data-replay-public>Verify your phone on Chert</h1>
 <p class="lead">Open Chert and verify your phone there by text. Your trial line is then ready for your Nomi.</p>
 <div class="actions">${external(t.verificationUrl, 'Open Chert')}</div>
 <p class="status" aria-live="polite">Waiting for your phone to be verified. This page moves on by itself.</p>`;
 }
 
 function chertKey(view: SetupView, chertOrigin: string): string {
-  return `${progress(view)}<h1>Add a Chert API key</h1>
+  return `${progress(view)}<h1 data-replay-public>Add a Chert API key</h1>
 <p class="lead">This connector reads and sends the texts on your Chert line with a project API key.</p>
 ${chertKeyHow(chertOrigin)}
 ${chertKeyForm('Save key')}`;
 }
 
 function nomiKey(view: SetupView): string {
-  return `${progress(view)}<h1>Connect Nomi</h1>
+  return `${progress(view)}<h1 data-replay-public>Connect Nomi</h1>
 <p class="lead">${NOMI_KEY_HOW}</p>
 ${nomiKeyForm('Connect Nomi')}`;
 }
 
 function choose(view: SetupView, nomis: Array<{ id: string; name: string }> | undefined, error: string | null | undefined): string {
   if (error || !nomis?.length) {
-    return `${progress(view)}<h1>Choose your Nomi</h1>
+    return `${progress(view)}<h1 data-replay-public>Choose your Nomi</h1>
 <p class="error" role="alert">${esc(error ?? 'Your Nomis could not be listed. Try again in a moment.')}</p>
 <p class="lead">To use another Nomi account, paste its key. ${NOMI_KEY_HOW}</p>
 ${nomiKeyForm('Connect Nomi')}`;
   }
-  return `${progress(view)}<h1>Choose your Nomi</h1>
+  return `${progress(view)}<h1 data-replay-public>Choose your Nomi</h1>
 <p class="lead">Texts${view.voice ? ' and calls' : ''} on your Chert line go to the Nomi you choose.</p>
 ${picker(nomis, 'Use this Nomi', view)}`;
 }
@@ -717,7 +721,7 @@ function phoneForm(view: SetupView, button: string): string {
 }
 
 function phone(view: SetupView): string {
-  return `${progress(view)}<h1>Pair your phone</h1>
+  return `${progress(view)}<h1 data-replay-public>Pair your phone</h1>
 <div data-hide-on-code>
 <p class="lead">Enter the number of the phone you will text${view.voice ? ' and call' : ''} from. Next you text a short code from it to your Chert line.</p>
 ${phoneForm(view, 'Get my code')}
@@ -731,7 +735,7 @@ function pair(view: SetupView): string {
   const intro = view.pairing.active
     ? `<p class="lead">Your code is active. Text it from the phone ending in <strong>${esc(view.ownerLast4 ?? '')}</strong> to ${line}. Codes are shown only once; if you lost it, get a new one.</p>`
     : `<p class="lead">Get a code, then text it from the phone ending in <strong>${esc(view.ownerLast4 ?? '')}</strong> to ${line}.</p>`;
-  return `${progress(view)}<h1>Pair your phone</h1>
+  return `${progress(view)}<h1 data-replay-public>Pair your phone</h1>
 <div data-hide-on-code>
 ${intro}
 ${form('/setup/pair-code', '', submit(view.pairing.active ? 'Get a new code' : 'Get my code'))}
@@ -862,7 +866,7 @@ ${form('/disconnect', '', submit('Disconnect now', 'danger'))}`, 'minor danger')
 }
 
 function disconnected(): string {
-  return `<h1>Disconnected</h1>
+  return `<h1 data-replay-public>Disconnected</h1>
 <p class="lead">Your Nomi no longer answers on the Chert line, and this connector no longer holds your keys or phone number.</p>
 <p class="body">Conversations already saved in Nomi stay in Nomi.</p>
 <div class="spaced">${signInForm('Set up again')}</div>`;
@@ -906,6 +910,7 @@ function pollMs(view: SetupView): number {
 }
 
 interface Layout {
+  replay?: ReplayConfig;
   title: string;
   publicOrigin?: string;
   nonce: string;
@@ -968,6 +973,7 @@ ${page.notes}
 </main>
 </div>
 <script nonce="${nonce}">${SCRIPT}</script>
+${page.replay && page.publicOrigin ? `<script nonce="${nonce}">${replayScript(page.replay,page.publicOrigin,page.nonce)}</script>` : ''}
 </body>
 </html>`;
 }
@@ -977,9 +983,9 @@ export function renderPage(input: PageInput): string {
   const notice = view.notice ? `<div class="notice" role="status">${ICON.alert}<p>${esc(view.notice)}</p></div>` : '';
   const title = view.step === 'status' && view.nomi ? `${view.nomi.name} on Chert` : 'Link your Nomi';
   return layout({
-    title, publicOrigin: input.publicOrigin, nonce: input.nonce, csrf: input.csrf,
+    title, replay: input.replay, publicOrigin: input.publicOrigin, nonce: input.nonce, csrf: input.csrf,
     attrs: ` data-analytics="${input.analytics ? '1' : '0'}" data-step="${esc(view.step)}" data-poll="${pollMs(view)}"${view.limited ? ' data-limited="1"' : ''}`,
-    content: `${notice}${body(input)}${input.analytics && view.step === 'start' ? '<p class="hint">We use anonymous browser and setup counts to improve this connector. No keys or conversations are tracked. <a href="/?analytics=off">Turn off usage analytics</a></p>' : ''}`, voice: view.voice, notes: notes(view),
+    content: `${notice}${body(input)}${input.analytics ? `<p class="hint">${input.replay ? 'We use PostHog to record setup clicks and page interactions. Inputs and personal details are masked.' : 'We use anonymous browser and setup counts to improve this connector. No keys or conversations are tracked.'} <a href="/?analytics=off">Turn off usage analytics${input.replay ? ' and recordings' : ''}</a></p>` : ''}`, voice: view.voice, notes: notes(view),
   });
 }
 

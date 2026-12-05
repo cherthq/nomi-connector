@@ -3,6 +3,7 @@ import { z } from 'zod';
 /** Every setting the connector reads, from the environment only. Secrets are never logged or returned. */
 export interface Config {
   port: number;
+  replay?: { token: string; host: string };
   /** The connector's own public address, used in setup links. No trailing slash. */
   publicOrigin: string;
   /** Postgres connection string. Without it the connector keeps state in memory, which is only for tests and local runs. */
@@ -64,7 +65,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const operatorToken = env.OPERATOR_TOKEN;
   if (operatorToken !== undefined && operatorToken.length < 32) throw new Error('OPERATOR_TOKEN must be at least 32 characters');
   const sessionKey = env.CONNECTOR_SESSION_KEY ? decodeKey(env.CONNECTOR_SESSION_KEY, 'CONNECTOR_SESSION_KEY') : undefined;
+  let replay: Config['replay'];
+  if (env.POSTHOG_PROJECT_TOKEN || env.POSTHOG_HOST) {
+    if (!env.POSTHOG_PROJECT_TOKEN || !/^phc_[A-Za-z0-9]+$/.test(env.POSTHOG_PROJECT_TOKEN)) throw new Error('POSTHOG_PROJECT_TOKEN must be a public project token');
+    const host = env.POSTHOG_HOST;
+    if (!host || !['https://us.i.posthog.com','https://eu.i.posthog.com'].includes(host)) throw new Error('POSTHOG_HOST must be a supported HTTPS ingestion origin');
+    replay = { token: env.POSTHOG_PROJECT_TOKEN, host };
+  }
   return {
+    replay,
     port,
     publicOrigin,
     databaseUrl: env.DATABASE_URL || undefined,
