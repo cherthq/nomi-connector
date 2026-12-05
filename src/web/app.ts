@@ -107,6 +107,7 @@ export function createApp(deps: WebDeps): Hono<AppEnv> {
     const id = visitorFrom(c); if (id) analytics?.record(id,event);
   };
   const trackView = (c: Context<AppEnv>, view: Awaited<ReturnType<SetupService['view']>>) => {
+    if(view.managedAuthorization&&view.state==='setup'&&view.ownerLast4)track(c,'phone');
     if (view.step === 'status') track(c, view.limited ? 'existing' : 'complete');
     else if (view.step !== 'start' && view.step !== 'signin' && view.step !== 'disconnected') {
       track(c,'signed_in');

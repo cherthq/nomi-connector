@@ -282,6 +282,8 @@ export class MessageLoop {
       }
       await this.readBackStates(binding, items);
       return true;
+    } catch(error) {
+      await this.onChertFailure(error,'poll');return false;
     } finally {
       this.polling = false;
     }
@@ -458,7 +460,9 @@ export class MessageLoop {
   private async deliver(binding: Binding, message: InboundMessage): Promise<boolean> {
     const { store, secrets, control, log } = this.deps;
     const ids = { binding_id: binding.id, message_id: message.chertMessageId };
-    const apiKey = await secrets.get(binding.id, 'chert_api_key');
+    let apiKey:string|undefined;
+    try {apiKey=await secrets.get(binding.id,'chert_api_key');}
+    catch(error){await this.onChertFailure(error,'send');return false;}
     const phone = await secrets.get(binding.id, 'owner_phone');
     if (!apiKey || !phone || !binding.chertProjectId || !binding.chertLineId || !message.replySealed) {
       await this.needsAttention(binding, 'chert_key_invalid');

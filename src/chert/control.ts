@@ -94,25 +94,28 @@ export interface LoginStart {
 export type LoginPoll =
   | { status: 'pending' }
   | { status: 'expired' }
-  | { status: 'approved'; accessToken: string; projectId: string; projectName: string | null; expiresIn: number };
+  | { status: 'approved'; accessToken: string; projectId: string; projectName: string | null; expiresIn: number; grant?: NomiGrant };
+
+export interface NomiGrant { access: string; refresh: string; expiresAt: number; projectId: string; lineId: string; phone: string }
+const approvedNomi=z.object({status:z.literal('approved'),authorization:z.literal('nomi'),access_token:z.string().regex(/^fna_[A-Za-z0-9_-]{43}$/),refresh_token:z.string().regex(/^fnr_[A-Za-z0-9_-]{43}$/),expires_in:z.number().int().positive().max(900),project:z.object({id:uuid,name:z.string().nullish()}),line_id:uuid,owner_phone:z.string().regex(/^\+[1-9][0-9]{7,14}$/)});
 
 export type CallReadiness = 'waiting' | 'ready' | 'terminal';
 
 export class ChertControl {
   private readonly fetchImpl: typeof fetch;
 
-  constructor(readonly origin: string, fetchImpl?: typeof fetch) {
+  constructor(readonly origin: string, fetchImpl?: typeof fetch, private readonly nomiClientSecret?: string) {
     this.fetchImpl = fetchImpl ?? fetch;
   }
 
   // Browser sign-in (device login). No credential.
 
-  async startLogin(deviceName: string): Promise<LoginStart> {
+  async startLogin(deviceName: string, nomi=false): Promise<LoginStart> {
     const data = z.object({
       device_code: z.string().regex(/^fdc_[A-Za-z0-9_-]{43}$/), user_code: z.string().max(20),
       verification_url: z.string().url(), verification_url_complete: z.string().url(),
       expires_in: z.number().int().positive().max(3600), interval: z.number().int().positive().max(60),
-    }).safeParse(await this.request('POST', '/api/v1/cli/logins', { body: { device_name: deviceName } }));
+    }).safeParse(await this.request('POST', nomi?'/api/v1/nomi/logins':'/api/v1/cli/logins', { body: nomi?{}:{ device_name: deviceName } }));
     if (!data.success) throw new ChertError('invalid', 200, 'response_invalid');
     const { verification_url: page, verification_url_complete: direct } = data.data;
     // The page must be Chert's own: a sign-in link pointing elsewhere is not shown to the person.
@@ -123,12 +126,12 @@ export class ChertControl {
       verificationUrlComplete: direct, expiresIn: data.data.expires_in, interval: data.data.interval };
   }
 
-  async pollLogin(deviceCode: string): Promise<LoginPoll> {
+  async pollLogin(deviceCode: string, nomi=false): Promise<LoginPoll> {
     let response: Response;
     try {
-      response = await this.fetchImpl(new URL('/api/v1/cli/logins/token', this.origin), {
+      response = await this.fetchImpl(new URL(nomi?'/api/v1/nomi/token':'/api/v1/cli/logins/token', this.origin), {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
-        headers: { 'content-type': 'application/json' }, body: JSON.stringify({ device_code: deviceCode }),
+        headers: { 'content-type': 'application/json',...(nomi&&this.nomiClientSecret?{'x-chert-nomi-client':this.nomiClientSecret}:{}) }, body: JSON.stringify({ device_code: deviceCode }),
       });
     } catch {
       return { status: 'pending' };
@@ -140,6 +143,12 @@ export class ChertControl {
     if (response.status !== 200) throw await this.refusal(response);
     const answer = (await this.json(response) as { data?: unknown })?.data as { status?: unknown } | undefined;
     if (answer?.status === 'pending') return { status: 'pending' };
+    if(nomi) {
+      const parsed=approvedNomi.safeParse(answer);
+      if(!parsed.success)throw new ChertError('invalid',200,'response_invalid');
+      const g=this.grant(parsed.data);
+      return {status:'approved',accessToken:g.access,projectId:g.projectId,projectName:parsed.data.project.name??null,expiresIn:parsed.data.expires_in,grant:g};
+    }
     const approved = z.object({
       status: z.literal('approved'), access_token: z.string().regex(/^ftu_[A-Za-z0-9_-]{43}$/),
       project: z.object({ id: uuid, name: z.string().nullish() }), expires_in: z.number().int().positive(),
@@ -147,6 +156,21 @@ export class ChertControl {
     if (!approved.success) throw new ChertError('invalid', 200, 'response_invalid');
     return { status: 'approved', accessToken: approved.data.access_token, projectId: approved.data.project.id,
       projectName: approved.data.project.name ?? null, expiresIn: approved.data.expires_in };
+  }
+
+  private grant(data:z.infer<typeof approvedNomi>):NomiGrant {
+    return {access:data.access_token,refresh:data.refresh_token,expiresAt:Date.now()+data.expires_in*1000,projectId:data.project.id,lineId:data.line_id,phone:data.owner_phone};
+  }
+  async refreshGrant(refresh:string):Promise<NomiGrant> {
+    const data=approvedNomi.safeParse(await this.request('POST','/api/v1/nomi/refresh',{body:{refresh_token:refresh}}));
+    if(!data.success)throw new ChertError('invalid',200,'response_invalid');
+    return this.grant(data.data);
+  }
+  async revokeGrant(token:string):Promise<void> {
+    await this.request('POST','/api/v1/nomi/revoke',{body:{token}});
+  }
+  async adoptGrant(access:string,binding:string,connection:string):Promise<void> {
+    await this.request('POST','/api/v1/connectors',{token:access,body:{action:'adopt',binding_id:binding,connection}});
   }
 
   // Sign-in credential (ftu_) or API key.
@@ -265,7 +289,12 @@ export class ChertControl {
   }
 
   private async request(method: 'GET' | 'POST', path: string, options: { token?: string; project?: string; body?: unknown; idempotencyKey?: string }): Promise<unknown> {
+    if(options.token?.startsWith('fna_')) {
+      options={token:options.token,body:{method,path:new URL(path,this.origin).pathname,...(options.body!==undefined?{body:options.body}:{}),...(options.idempotencyKey?{idempotency_key:options.idempotencyKey}:{})}};
+      method='POST';path='/api/v1/nomi/request';
+    }
     const headers: Record<string, string> = { accept: 'application/json' };
+    if(path.startsWith('/api/v1/nomi/')&&this.nomiClientSecret)headers['x-chert-nomi-client']=this.nomiClientSecret;
     if (options.token) headers.authorization = `Bearer ${options.token}`;
     if (options.project) headers['x-chert-project-id'] = options.project;
     if (options.body !== undefined) headers['content-type'] = 'application/json';

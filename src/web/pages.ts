@@ -608,10 +608,12 @@ const limitsBox = (view: SetupView) =>
   `<section class="box" aria-labelledby="limits-h"><h2 id="limits-h">Before you pair: costs and limits</h2>${list(limitsItems(view))}</section>`;
 
 function progress(view: SetupView): string {
-  const n = STEP_NUMBER[view.step];
+  const simple=view.managedAuthorization||view.simpleSignup&&view.step==='signin';
+  const n = simple?({signin:1,nomi_key:2,choose:3} as Partial<Record<SetupView['step'],number>>)[view.step]:STEP_NUMBER[view.step];
   if (!n) return '';
-  const segments = Array.from({ length: STEPS }, (_, i) => `<span${i < n ? ' class="on"' : ''}></span>`).join('');
-  return `<div class="progress"><div class="segments" aria-hidden="true">${segments}</div><p class="step">Step ${n} of ${STEPS}</p></div>`;
+  const count=simple?3:STEPS;
+  const segments = Array.from({ length: count }, (_, i) => `<span${i < n ? ' class="on"' : ''}></span>`).join('');
+  return `<div class="progress"><div class="segments" aria-hidden="true">${segments}</div><p class="step">Step ${n} of ${count}</p></div>`;
 }
 
 /** The line in a sentence: a phone number stays on one line; an Apple Account email may wrap. */
@@ -637,7 +639,11 @@ ${to ? `<div class="actions"><a class="btn primary" id="pair-sms" data-to="${esc
 
 function start(view: SetupView): string {
   const title = view.voice ? 'Text and call your Nomi' : 'Text your Nomi';
-  const steps: Array<[string, string]> = [
+  const steps: Array<[string, string]> = view.simpleSignup?[
+    ['Link your phone', 'Sign in or create a Chert account, then verify your phone once.'],
+    ['Connect Nomi', 'Paste your Nomi API key and choose your companion and call voice.'],
+    ['Text or call', 'Save your Nomi as a contact. No Chert API key needed.'],
+  ]:[
     ['Sign in with Chert', 'Approve on Chert. A project without a line gets a free trial line.'],
     ['Add a Chert API key', 'So this connector can read and send the texts on your line.'],
     ['Connect Nomi', 'Paste the API key from the Nomi app.'],
@@ -776,6 +782,7 @@ function attention(view: SetupView, chertOrigin: string, nomis: PageInput['nomis
       return box('Sign in with Chert again', `<p>Your Chert sign-in ended${ended}. Sign in again ${effect}.</p>${signInForm('Sign in with Chert')}`);
     }
     case 'chert_key_invalid':
+      if(view.managedAuthorization)return box('Reconnect with Chert',`<p>Your Chert authorization ended. Sign in and verify your paired phone to reconnect.</p>${signInForm('Reconnect with Chert')}`);
       return box('Add a new Chert API key', `<p>Chert no longer accepts the saved project API key, so texts are paused. Create a new key and paste it here.</p>${chertKeyHow(chertOrigin)}${chertKeyForm('Save key', 'chert-key-fix')}`);
     case 'line_unavailable':
       return box('Calls are not available right now', `<p>Your Chert line is not available for calls right now.${paused ? '' : ' Texts still work.'} Check again in a few minutes.</p>${recheck}`);
@@ -856,8 +863,8 @@ ${accordion('<h2 id="limits-h">Costs and limits</h2>', list(limitsItems(view)))}
 <section aria-labelledby="manage-h"><h2 class="manage-h" id="manage-h">Manage</h2>
 <div class="accordion">
 ${view.limited ? '' : `${view.voice ? accordion('Call voice', form('/setup/voice', voicePicker(view.voiceChoice), submit('Save voice')), 'minor') : ''}${accordion('Replace the Nomi API key', `<p>${NOMI_KEY_HOW}</p>${nomiKeyForm('Save Nomi key', 'nomi-key-manage')}`, 'minor')}
-${accordion('Replace the Chert API key', `${chertKeyHow(chertOrigin)}${chertKeyForm('Save key', 'chert-key-manage')}`, 'minor')}`}
-${accordion('Sign in with Chert again', `<p>Renews this connector’s Chert sign-in for another 30 days.</p>${signInForm('Sign in with Chert')}`, 'minor')}
+${view.managedAuthorization?'':accordion('Replace the Chert API key', `${chertKeyHow(chertOrigin)}${chertKeyForm('Save key', 'chert-key-manage')}`, 'minor')}`}
+${accordion('Sign in with Chert again', `<p>${view.managedAuthorization?'Access renews automatically while connected. Sign in again to reconnect if access ends.':'Renews this connector’s Chert sign-in for another 30 days.'}</p>${signInForm('Sign in with Chert')}`, 'minor')}
 ${accordion('Disconnect', `<p>Your Nomi stops answering on this line at once, waiting texts are dropped, and this connector deletes your keys and phone number.</p>
 <p>Conversations already saved in Nomi stay in Nomi.</p>
 ${form('/disconnect', '', submit('Disconnect now', 'danger'))}`, 'minor danger')}

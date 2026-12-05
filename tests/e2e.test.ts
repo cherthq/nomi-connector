@@ -40,23 +40,26 @@ const json = (res: ServerResponse, status: number, body: unknown) => { res.write
 const readBody = (req: IncomingMessage) => new Promise<string>(resolve => { let s = ''; req.on('data', c => { s += c; }); req.on('end', () => resolve(s)); });
 const listen = (server: Server) => new Promise<string>(resolve => server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${(server.address() as AddressInfo).port}`)));
 
-async function startFakes(): Promise<Fakes & { chertOrigin: string; nomiOrigin: string }> {
+async function startFakes(simple=false): Promise<Fakes & { chertOrigin: string; nomiOrigin: string }> {
   const fakes = { inbound: [], sent: [], nomiAsked: [], activated: [], logins: 0 } as unknown as Fakes;
   let chertOrigin = '';
   fakes.chert = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://x');
-    const body = req.method === 'POST' ? await readBody(req) : '';
-    const auth = req.headers.authorization ?? '';
+    let method=req.method;
+    let body = req.method === 'POST' ? await readBody(req) : '';
+    let auth = req.headers.authorization ?? '';
     const data = (value: unknown, status = 200) => json(res, status, { data: value, request_id: randomUUID() });
-    if (url.pathname === '/api/v1/cli/logins') return data({
+    if (url.pathname === '/api/v1/cli/logins'||url.pathname==='/api/v1/nomi/logins') return data({
       device_code: `fdc_${'d'.repeat(43)}`, user_code: 'ABCD-EFGH', verification_url: `${chertOrigin}/cli`,
       verification_url_complete: `${chertOrigin}/cli?code=ABCD-EFGH`, expires_in: 1800, interval: 1,
     });
-    if (url.pathname === '/api/v1/cli/logins/token') {
+    if (url.pathname === '/api/v1/cli/logins/token'||url.pathname==='/api/v1/nomi/token') {
       fakes.logins += 1;
       if (fakes.logins === 1) { res.writeHead(202); return res.end(); }
+      if(simple)return data({status:'approved',authorization:'nomi',access_token:'fna_'+'a'.repeat(43),refresh_token:'fnr_'+'r'.repeat(43),expires_in:900,project:{id:PROJECT,name:'Nomi'},line_id:LINE,owner_phone:OWNER});
       return data({ status: 'approved', access_token: `ftu_${'u'.repeat(43)}`, project: { id: PROJECT, name: 'Pilot' }, expires_in: 2_592_000 });
     }
+    if(url.pathname==='/api/v1/nomi/request'&&auth.startsWith('Bearer fna_')) {const operation=JSON.parse(body);url.pathname=operation.path;method=operation.method;body=JSON.stringify(operation.body??{});req.headers['idempotency-key']=operation.idempotency_key;auth='Bearer ft-synthetic';}
     if (!auth.startsWith('Bearer ft')) return json(res, 401, { error: { code: 'unauthorized' } });
     if (url.pathname === '/api/v1/cli/whoami') return data({ role: 'owner', project: { id: PROJECT, name: 'Pilot' } });
     if (url.pathname === '/api/v1/allowance') return data({ shared: true, plan: 'trial', minutes_left: 10, trial_minutes_left: 10 });
@@ -64,14 +67,14 @@ async function startFakes(): Promise<Fakes & { chertOrigin: string; nomiOrigin: 
       id: LINE, display_name: 'Pilot line', phone_number: '+15557770000', status: 'available', inbound_policy: 'customer_decides',
       default_assistant_id: null, current_call_id: null, assignment_generation: 7,
     }] });
-    if (url.pathname === '/api/v1/connectors' && req.method === 'GET') return data([]);
+    if (url.pathname === '/api/v1/connectors' && method === 'GET') return data([]);
     if (url.pathname === '/api/v1/connectors') {
       const input = JSON.parse(body) as Record<string, unknown>;
       if (input.action === 'enroll') return data({ scope: SCOPE, state: 'standby', credentials: { connection: `ftc_${'c'.repeat(43)}`, recovery: `ftc_${'r'.repeat(43)}` } });
       fakes.activated.push(input);
       return data({});
     }
-    if (url.pathname === '/api/v1/shared-messages' && req.method === 'GET') return data({ items: [...fakes.inbound].reverse() });
+    if (url.pathname === '/api/v1/shared-messages' && method === 'GET') return data({ items: [...fakes.inbound].reverse() });
     if (url.pathname === '/api/v1/shared-messages') {
       const input = JSON.parse(body) as { recipient: string; text: string };
       fakes.sent.push({ recipient: input.recipient, text: input.text, key: String(req.headers['idempotency-key']) });
@@ -137,7 +140,7 @@ async function eventually(predicate: () => boolean | Promise<boolean>, timeoutMs
   throw new Error(`${label} not met in time`);
 }
 
-describe('the whole connector, end to end', () => {
+describe.each([false,true])('the whole connector, end to end (simple signup: %s)', (simple) => {
   let fakes: Awaited<ReturnType<typeof startFakes>>;
   let service: Service;
   const rooms = new FakeRooms();
@@ -147,12 +150,13 @@ describe('the whole connector, end to end', () => {
   let origin = '';
 
   beforeAll(async () => {
-    fakes = await startFakes();
+    fakes = await startFakes(simple);
     const probe = createServer();
     const port = await new Promise<number>(resolve => probe.listen(0, '127.0.0.1', () => resolve((probe.address() as AddressInfo).port)));
     await new Promise(resolve => probe.close(resolve));
     origin = `http://127.0.0.1:${port}`;
     const config = loadConfig({
+      CHERT_SIMPLE_SIGNUP:simple?'1':'0', CHERT_NOMI_CLIENT_SECRET:'synthetic-client-secret-not-for-production',
       OPERATOR_TOKEN: 'test-operator-token-for-analytics-12345', CONNECTOR_SEAL_KEY: randomBytes(32).toString('base64'), PUBLIC_ORIGIN: origin, CHERT_ORIGIN: fakes.chertOrigin,
       NOMI_ORIGIN: fakes.nomiOrigin, CHERT_RELAY_ORIGIN: fakes.relay.origin, POLL_INTERVAL_MS: '500',
       LIVEKIT_URL: 'wss://livekit.example.test', LIVEKIT_API_KEY: 'k', LIVEKIT_API_SECRET: 's', OPENAI_API_KEY: 'o',
@@ -196,17 +200,19 @@ describe('the whole connector, end to end', () => {
 
   it('sets up through the pages, pairs by text, and answers a text through Nomi', async () => {
     expect(await post('/setup/start')).toMatchObject({ ok: true });
-    await eventually(async () => (await status()).step === 'chert_key', 8000, 'signed in');
-    expect(await post('/setup/chert-key', { key: CHERT_KEY })).toMatchObject({ ok: true });
+    await eventually(async () => (await status()).step === (simple?'nomi_key':'chert_key'), 8000, 'signed in');
+    if(!simple)expect(await post('/setup/chert-key', { key: CHERT_KEY })).toMatchObject({ ok: true });
     expect(await post('/setup/nomi-key', { key: NOMI_KEY })).toMatchObject({ ok: true });
     expect((await page()).html).toContain('Mia');
     expect(await post('/setup/nomi', { nomiId: NOMI_ID })).toMatchObject({ ok: true });
+    if(!simple){
     const pairing = await post('/setup/phone', { phone: OWNER });
     expect(pairing).toMatchObject({ ok: true, last4: '1111' });
     fakes.inbound.push({ id: 'pair-1', line_id: LINE, direction: 'inbound', state: 'received', masked_recipient: '•••1111', text: String(pairing.code), created_at: new Date().toISOString() });
+    }
     await eventually(async () => (await status()).step === 'status', 8000, 'paired');
     expect(await status()).toMatchObject({ state: 'ready', calls: 'on' });
-    expect(fakes.sent.map(s => s.text).join('\n')).toMatch(/Paired with Mia/);
+    if(!simple)expect(fakes.sent.map(s => s.text).join('\n')).toMatch(/Paired with Mia/);
     expect(fakes.activated[0]).toMatchObject({ action: 'activate', expected_binding_id: null, assignment_generation: 7 });
     expect(fakes.nomiAsked).toEqual([]);
 
@@ -257,7 +263,7 @@ describe('the whole connector, end to end', () => {
 
   it('never logs a credential, phone number or any words', () => {
     const all = logs.join('\n');
-    expect(all).not.toMatch(/ftu_|ftc_|ftk_|eyJ|sk-/);
+    expect(all).not.toMatch(/ftu_|ftc_|ftk_|fna_|fnr_|eyJ|sk-/);
     expect(all).not.toContain('5550001111');
     expect(all).not.toContain(NOMI_KEY);
     expect(all).not.toMatch(/Pepper|cat called|Mia heard/);

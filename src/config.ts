@@ -13,6 +13,8 @@ export interface Config {
   /** Signs setup cookies, form tokens and pairing digests when set; otherwise the lowest seal key version does. */
   sessionKey?: Buffer;
   chertOrigin: string;
+  simpleSignup?: boolean;
+  nomiClientSecret?: string;
   relayOrigin: string;
   nomiOrigin: string;
   /** FaceTime Audio needs a LiveKit project and a speech provider. Without them the connector serves iMessage only. */
@@ -65,6 +67,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const operatorToken = env.OPERATOR_TOKEN;
   if (operatorToken !== undefined && operatorToken.length < 32) throw new Error('OPERATOR_TOKEN must be at least 32 characters');
   const sessionKey = env.CONNECTOR_SESSION_KEY ? decodeKey(env.CONNECTOR_SESSION_KEY, 'CONNECTOR_SESSION_KEY') : undefined;
+  if(env.CHERT_SIMPLE_SIGNUP==='1'&&(!env.CHERT_NOMI_CLIENT_SECRET||env.CHERT_NOMI_CLIENT_SECRET.length<32))throw new Error('CHERT_NOMI_CLIENT_SECRET is required for simple signup');
   let replay: Config['replay'];
   if (env.POSTHOG_PROJECT_TOKEN || env.POSTHOG_HOST) {
     if (!env.POSTHOG_PROJECT_TOKEN || !/^phc_[A-Za-z0-9]+$/.test(env.POSTHOG_PROJECT_TOKEN)) throw new Error('POSTHOG_PROJECT_TOKEN must be a public project token');
@@ -73,6 +76,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     replay = { token: env.POSTHOG_PROJECT_TOKEN, host };
   }
   return {
+    simpleSignup: env.CHERT_SIMPLE_SIGNUP==='1',
+    nomiClientSecret: env.CHERT_NOMI_CLIENT_SECRET,
     replay,
     port,
     publicOrigin,

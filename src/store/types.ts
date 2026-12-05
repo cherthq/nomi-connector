@@ -20,6 +20,7 @@ export type AttentionReason =
 export type SecretName =
   | 'nomi_api_key'      // the person's Nomi API key
   | 'chert_login'       // the ftu_ command-line credential from Chert's browser sign-in (30 days)
+  | 'chert_grant'       // sealed, rotating Nomi authorization; presence disables legacy credential fallback
   | 'chert_api_key'     // the ftk_ project API key (shared messages)
   | 'owner_phone'       // the verified owner phone, E.164
   | 'connector_connection' // the ftc_ connection credential of the connector binding
