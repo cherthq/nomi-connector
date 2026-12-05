@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { TypingSession } from './typing.js';
 import { CHERT_MAX_TEXT, ChertError, last4, type ChertControl, type SharedMessage } from '../chert/control.js';
 import type { Logger } from '../log.js';
 import { NomiError, type NomiClient } from '../nomi/client.js';
@@ -136,6 +138,8 @@ export class MessageLoop {
   private pollTimer: ReturnType<typeof setTimeout> | undefined;
   private started = false;
   private stopped = false;
+  private typing: TypingSession | undefined;
+  private typingCleanup: Promise<void> = Promise.resolve();
   private normalMs = DEFAULT_POLL_MS;
   /** When a text last came in or went out; the cadence follows it. A new loop starts at the normal cadence. */
   private lastActivity: number;
@@ -173,11 +177,12 @@ export class MessageLoop {
     this.schedule(Math.floor(this.random() * this.pollDelayMs()));
   }
 
-  stop(): void {
+  stop(): Promise<void> {
     this.stopped = true;
     clearTimeout(this.wake);
     clearTimeout(this.pollTimer);
     this.unsubscribe();
+    return this.stopTyping();
   }
 
   /** How long the loop waits before its next read of Chert's list. */
@@ -349,6 +354,7 @@ export class MessageLoop {
       }
     } finally {
       this.draining = false;
+      void this.stopTyping();
     }
   }
 
@@ -378,6 +384,7 @@ export class MessageLoop {
       { state: 'nomi_pending', attempts: message.attempts + 1, notBefore: null });
     if (!pending) return true; // another writer moved it
     const started = this.now();
+    this.startTyping(binding);
     try {
       const result = await nomi.client.chat(nomi.nomiId, text);
       await store.transitionInbound(binding.id, message.chertMessageId, ['nomi_pending'], {
@@ -387,9 +394,58 @@ export class MessageLoop {
       log.info('nomi_replied', { ...id, nomi_ms: this.now() - started });
       return true;
     } catch (error) {
+      void this.stopTyping();
       if (!(error instanceof NomiError)) throw error;
       return this.onNomiFailure(binding, message, pending.attempts, error, nomi.nomiName);
     }
+  }
+
+  /** Starts independently of the text journal. No capability or indicator failure can delay a reply. */
+  private startTyping(binding: Binding): void {
+    const prior = this.stopTyping();
+    if (this.stopped || !binding.chertProjectId || !binding.chertLineId) return;
+    const { control, secrets, store, log } = this.deps;
+    const project = binding.chertProjectId;
+    const line = binding.chertLineId;
+    const typingId = randomUUID();
+    let sequence = 0;
+    let attempted = false;
+    let target: { token: string; recipient: string } | undefined;
+    const session = new TypingSession(async (on, signal) => {
+      if (on) {
+        // A previous answer's final stop must finish before this answer can start an indicator.
+        await prior;
+        signal.throwIfAborted();
+        const current = await store.getBinding(binding.id);
+        signal.throwIfAborted();
+        if (!session.active || this.stopped || current?.state !== 'ready' || current.chertProjectId !== project || current.chertLineId !== line) return false;
+        if (!target) {
+          const token = await secrets.get(binding.id, 'chert_api_key');
+          const recipient = await secrets.get(binding.id, 'owner_phone');
+          signal.throwIfAborted();
+          if (!session.active || !token || !recipient) return false;
+          target = { token, recipient };
+          const capabilities = await control.sharedMessageCapabilities(token, project, { lineId: line, recipient }, signal);
+          signal.throwIfAborted();
+          if (!session.active || !capabilities.typing) return false;
+        }
+        attempted = true;
+      }
+      if (!target || !attempted) return;
+      signal.throwIfAborted();
+      await control.setSharedTyping(target.token, project, {
+        lineId: line, recipient: target.recipient, typingId, sequence: sequence++, state: on ? 'typing' : 'stopped',
+      }, signal);
+    }, () => log.warn('typing_failed', { binding_id: binding.id }));
+    this.typing = session;
+    session.start();
+  }
+
+  private stopTyping(): Promise<void> {
+    const typing = this.typing;
+    this.typing = undefined;
+    if (typing) this.typingCleanup = Promise.all([this.typingCleanup, typing.stop()]).then(() => undefined);
+    return this.typingCleanup;
   }
 
   private async onNomiFailure(binding: Binding, message: InboundMessage, attempts: number, error: NomiError, name: string): Promise<boolean> {
@@ -475,6 +531,7 @@ export class MessageLoop {
     try {
       let sent: { id: string; state: string } | undefined;
       for (const [index, text] of parts.entries()) {
+        void this.stopTyping();
         sent = await control.sendSharedMessage(apiKey, binding.chertProjectId,
           { lineId: binding.chertLineId, recipient: phone, text }, parts.length === 1 ? key : `${key}-${index + 1}`);
       }

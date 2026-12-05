@@ -45,6 +45,7 @@ export class Supervisor {
   private reconciling: Promise<void> | undefined;
   private again = false;
   private stopped = false;
+  private stopping: Promise<void> | undefined;
 
   constructor(private readonly deps: SupervisorDeps) {}
 
@@ -55,13 +56,13 @@ export class Supervisor {
   }
 
   /** A binding changed (setup finished, disconnected, needs attention): reconcile now. */
-  bindingChanged(bindingId: string): void {
+  bindingChanged(bindingId: string): Promise<void> {
     this.deps.log.info('binding_changed', { binding_id: bindingId });
-    void this.reconcile();
+    return this.reconcile();
   }
 
   async reconcile(): Promise<void> {
-    if (this.stopped) return;
+    if (this.stopped) return this.stopping;
     if (this.reconciling) {
       this.again = true;
       return this.reconciling;
@@ -94,7 +95,7 @@ export class Supervisor {
         running.loop = this.deps.messageLoop(binding);
         running.loop.start(this.deps.pollIntervalMs);
       }
-      if (!wantLoop && running.loop) { running.loop.stop(); delete running.loop; }
+      if (!wantLoop && running.loop) { await running.loop.stop(); delete running.loop; }
       const holderKey = wantHolder ? `${binding.connectorBindingId}` : undefined;
       if (running.holder && running.holderKey !== holderKey) {
         await running.holder.stop().catch(error => this.deps.log.error('holder_stop_failed', { binding_id: binding.id, error }));
@@ -110,8 +111,9 @@ export class Supervisor {
     }
     for (const [id, running] of this.running) {
       if (wanted.has(id)) continue;
-      running.loop?.stop();
+      const stopping = running.loop?.stop();
       await running.holder?.stop().catch(error => this.deps.log.error('holder_stop_failed', { binding_id: id, error }));
+      await stopping;
       this.running.delete(id);
       this.releasing.add(id);
       this.deps.log.info('binding_released', { binding_id: id });
@@ -128,14 +130,15 @@ export class Supervisor {
   }
 
   /** Stops every loop and closes every relay socket at once (SIGTERM). */
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    if (this.stopping) return this.stopping;
     this.stopped = true;
     clearInterval(this.reconcileTimer);
-    await Promise.allSettled([...this.running.values()].map(async running => {
-      running.loop?.stop();
-      await running.holder?.stop();
-    }));
-    this.running.clear();
+    // A disconnect arriving during shutdown must await this same cleanup before revoking credentials.
+    this.stopping = Promise.allSettled([...this.running.values()].map(async running => {
+      await Promise.allSettled([running.loop?.stop(), running.holder?.stop()]);
+    })).then(() => { this.running.clear(); });
+    return this.stopping;
   }
 
   /** Counts for the operator route. */

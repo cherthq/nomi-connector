@@ -100,6 +100,10 @@ export interface NomiGrant { access: string; refresh: string; expiresAt: number;
 const approvedNomi=z.object({status:z.literal('approved'),authorization:z.literal('nomi'),access_token:z.string().regex(/^fna_[A-Za-z0-9_-]{43}$/),refresh_token:z.string().regex(/^fnr_[A-Za-z0-9_-]{43}$/),expires_in:z.number().int().positive().max(900),project:z.object({id:uuid,name:z.string().nullish()}),line_id:uuid,owner_phone:z.string().regex(/^\+[1-9][0-9]{7,14}$/)});
 
 export type CallReadiness = 'waiting' | 'ready' | 'terminal';
+export interface SharedMessageTarget { lineId: string; recipient: string }
+export const standardReactionSchema = z.enum(['love', 'like', 'dislike', 'laugh', 'emphasize', 'question']);
+export type StandardReaction = z.infer<typeof standardReactionSchema>;
+export interface SharedMessageCapabilities { typing: boolean; reactions: boolean; reason?: string }
 
 export class ChertControl {
   private readonly fetchImpl: typeof fetch;
@@ -288,9 +292,44 @@ export class ChertControl {
     return data.data;
   }
 
-  private async request(method: 'GET' | 'POST', path: string, options: { token?: string; project?: string; body?: unknown; idempotencyKey?: string }): Promise<unknown> {
+  /** Capabilities are checked for the current assignment; no additional credential or chat mapping is needed. */
+  async sharedMessageCapabilities(token: string, project: string, input: SharedMessageTarget, signal?: AbortSignal): Promise<SharedMessageCapabilities> {
+    const data = z.object({ typing: z.boolean(), reactions: z.boolean(), reason: z.string().max(200).optional() }).safeParse(
+      await this.request('POST', '/api/v1/shared-messages/capabilities', {
+        token, project, signal, body: { line_id: input.lineId, recipient: input.recipient },
+      }));
+    if (!data.success) throw new ChertError('invalid', 200, 'response_invalid');
+    return data.data;
+  }
+
+  /** The sequence orders one answer's transient updates; a stop permanently ends that typing id on Chert. */
+  async setSharedTyping(token: string, project: string, input: SharedMessageTarget & {
+    state: 'typing' | 'stopped'; typingId: string; sequence: number;
+  }, signal?: AbortSignal): Promise<void> {
+    const data = z.object({ status: z.literal('accepted'), state: z.literal(input.state), typing_id: z.literal(input.typingId), sequence: z.literal(input.sequence) }).safeParse(
+      await this.request('POST', '/api/v1/shared-messages/typing', {
+        token, project, signal, body: { line_id: input.lineId, recipient: input.recipient, state: input.state, typing_id: input.typingId, sequence: input.sequence },
+      }));
+    if (!data.success) throw new ChertError('invalid', 200, 'response_invalid');
+  }
+
+  /** Explicit add/remove only. A caller retries an uncertain result with this same idempotency key. */
+  async reactToSharedMessage(token: string, project: string, input: SharedMessageTarget & {
+    messageId: string; reaction: StandardReaction; action: 'add' | 'remove'; partIndex?: number;
+  }, idempotencyKey: string): Promise<void> {
+    if (!uuid.safeParse(input.messageId).success) throw new ChertError('invalid', undefined, 'message_id_invalid');
+    const part = input.partIndex ?? 0;
+    const data = z.object({ status: z.literal('accepted'), message_id: z.literal(input.messageId), reaction: z.literal(input.reaction), action: z.literal(input.action), part_index: z.literal(part) }).safeParse(
+      await this.request('POST', `/api/v1/shared-messages/${encodeURIComponent(input.messageId)}/reactions`, {
+        token, project, idempotencyKey,
+        body: { line_id: input.lineId, recipient: input.recipient, reaction: input.reaction, action: input.action, part_index: part },
+      }));
+    if (!data.success) throw new ChertError('invalid', 200, 'response_invalid');
+  }
+
+  private async request(method: 'GET' | 'POST', path: string, options: { token?: string; project?: string; body?: unknown; idempotencyKey?: string; signal?: AbortSignal }): Promise<unknown> {
     if(options.token?.startsWith('fna_')) {
-      options={token:options.token,body:{method,path:new URL(path,this.origin).pathname,...(options.body!==undefined?{body:options.body}:{}),...(options.idempotencyKey?{idempotency_key:options.idempotencyKey}:{})}};
+      options={token:options.token,signal:options.signal,body:{method,path:new URL(path,this.origin).pathname,...(options.body!==undefined?{body:options.body}:{}),...(options.idempotencyKey?{idempotency_key:options.idempotencyKey}:{})}};
       method='POST';path='/api/v1/nomi/request';
     }
     const headers: Record<string, string> = { accept: 'application/json' };
@@ -302,7 +341,7 @@ export class ChertControl {
     let response: Response;
     try {
       response = await this.fetchImpl(new URL(path, this.origin), {
-        method, headers, redirect: 'error', signal: AbortSignal.timeout(15_000),
+        method, headers, redirect: 'error', signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
         ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
       });
     } catch {

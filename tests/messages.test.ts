@@ -22,6 +22,9 @@ function harness(options: {
   send?: (sent: Sent) => Promise<{ id: string; state: string }>;
   list?: () => Promise<SharedMessage[]>;
   random?: () => number;
+  typingEnabled?: boolean;
+  typing?: (on: boolean, signal?: AbortSignal) => Promise<void>;
+  capabilities?: (signal?: AbortSignal) => Promise<{ typing: boolean; reactions: boolean }>;
 } = {}) {
   const store = new MemoryStore();
   const sealer = new Sealer(new Map([[1, randomBytes(32)]]));
@@ -35,7 +38,10 @@ function harness(options: {
   const changed: string[] = [];
   const paired: string[] = [];
   let reads = 0;
+  const typing: boolean[] = [];
   const control = {
+    async sharedMessageCapabilities(_key: string, _project: string, _target: unknown, signal?: AbortSignal) { return options.capabilities ? options.capabilities(signal) : { typing: options.typingEnabled ?? false, reactions: false }; },
+    async setSharedTyping(_key: string, _project: string, input: { state: string }, signal?: AbortSignal) { typing.push(input.state === 'typing'); await options.typing?.(input.state === 'typing', signal); },
     async listSharedMessages() { reads += 1; return options.list ? options.list() : list; },
     async sendSharedMessage(_key: string, _project: string, input: { lineId: string; recipient: string; text: string }, key: string) {
       const entry = { recipient: input.recipient, text: input.text, key };
@@ -73,7 +79,7 @@ function harness(options: {
     id, line_id: LINE, direction: 'inbound', state: 'received', masked_recipient: '•••4567', text, created_at: new Date(atMs).toISOString(), ...extra,
   });
   return {
-    store, secrets, companions, deps, logs, sent, asked, changed, paired, readyBinding, inbound,
+    store, secrets, companions, deps, logs, sent, asked, changed, paired, readyBinding, inbound, typing,
     setList(items: SharedMessage[]) { list = items; },
     advance(ms: number) { now += ms; },
     get reads() { return reads; },
@@ -649,5 +655,121 @@ describe('failures nobody awaits', () => {
     }
     expect(rejections).toEqual([]);
     expect(h.logs.some(line => line.includes('"event":"drain_failed"'))).toBe(true);
+  });
+});
+
+
+describe('typing around a text answer', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('starts only during active preparation and stops when the reply is submitted', async () => {
+    vi.useFakeTimers();
+    let finish!: (text: string) => void;
+    const reply = new Promise<string>(resolve => { finish = resolve; });
+    const h = harness({ typingEnabled: true, chat: async () => reply });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'hello', T0)]);
+    const loop = new MessageLoop(h.deps, binding);
+    const pending = loop.pollOnce();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.typing).toEqual([true]);
+    finish('reply');
+    await pending;
+    await loop.stop();
+    expect(h.typing).toEqual([true, false]);
+    expect(h.asked).toEqual(['hello']);
+    expect(h.sent).toHaveLength(1);
+  });
+
+  it('does not type for a text waiting behind a call or an unqualified line', async () => {
+    const h = harness({ typingEnabled: true });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'hello', T0)]);
+    const loop = new MessageLoop(h.deps, binding);
+    h.companions.get(binding.id).beginCall('call');
+    await loop.pollOnce();
+    expect(h.typing).toEqual([]);
+    expect(h.asked).toEqual([]);
+    await loop.stop();
+    const unqualified = harness();
+    const ready = await unqualified.readyBinding();
+    unqualified.setList([unqualified.inbound('m1', 'hello', T0)]);
+    const other = new MessageLoop(unqualified.deps, ready);
+    await other.pollOnce();
+    await other.stop();
+    expect(unqualified.typing).toEqual([]);
+    expect(unqualified.sent).toHaveLength(1);
+  });
+
+  it('stops on Nomi failure without changing the retry journal', async () => {
+    vi.useFakeTimers();
+    let fail!: (error: Error) => void;
+    const answer = new Promise<string>((_resolve, reject) => { fail = reject; });
+    const h = harness({ typingEnabled: true, chat: async () => answer });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'hello', T0)]);
+    const loop = new MessageLoop(h.deps, binding);
+    const pending = loop.pollOnce();
+    await vi.advanceTimersByTimeAsync(0);
+    fail(new NomiError('busy', 'NomiStillResponding', 409));
+    await pending;
+    await loop.stop();
+    expect(h.typing).toEqual([true, false]);
+    expect(await h.store.getInbound(binding.id, 'm1')).toMatchObject({ state: 'queued', attempts: 1 });
+  });
+
+  it('a stalled typing call does not hold or duplicate the text reply', async () => {
+    vi.useFakeTimers();
+    let finish!: (text: string) => void;
+    const reply = new Promise<string>(resolve => { finish = resolve; });
+    const h = harness({ typingEnabled: true, chat: async () => reply, typing: async on => { if (on) await new Promise(() => {}); } });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'hello', T0)]);
+    const loop = new MessageLoop(h.deps, binding);
+    const pending = loop.pollOnce();
+    await vi.advanceTimersByTimeAsync(0);
+    finish('reply');
+    await pending;
+    expect(h.sent).toHaveLength(1);
+    expect(h.asked).toEqual(['hello']);
+    const stopped = loop.stop();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await stopped;
+    expect(h.typing).toEqual([true, false]);
+  });
+
+  it('never starts typing if capability lookup completes after the reply', async () => {
+    vi.useFakeTimers();
+    let qualify!: (value: { typing: boolean; reactions: boolean }) => void;
+    const capability = new Promise<{ typing: boolean; reactions: boolean }>(resolve => { qualify = resolve; });
+    const h = harness({ capabilities: async () => capability });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'hello', T0)]);
+    const loop = new MessageLoop(h.deps, binding);
+    await loop.pollOnce();
+    qualify({ typing: true, reactions: true });
+    await loop.stop();
+    expect(h.typing).toEqual([]);
+    expect(h.sent).toHaveLength(1);
+  });
+
+  it('disconnect cleanup stops typing before a late Nomi completion', async () => {
+    vi.useFakeTimers();
+    let finish!: (text: string) => void;
+    const reply = new Promise<string>(resolve => { finish = resolve; });
+    const h = harness({ typingEnabled: true, chat: async () => reply });
+    const binding = await h.readyBinding();
+    h.setList([h.inbound('m1', 'hello', T0)]);
+    const loop = new MessageLoop(h.deps, binding);
+    const pending = loop.pollOnce();
+    await vi.advanceTimersByTimeAsync(0);
+    await h.store.updateBinding(binding.id, { state: 'disconnected' });
+    await loop.stop();
+    expect(h.typing).toEqual([true, false]);
+    finish('reply');
+    await pending;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.typing).toEqual([true, false]);
+    expect(h.sent).toHaveLength(0);
   });
 });
