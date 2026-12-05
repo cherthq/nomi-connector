@@ -45,6 +45,7 @@ export class Supervisor {
   private reconciling: Promise<void> | undefined;
   private again = false;
   private stopped = false;
+  private stopping: Promise<void> | undefined;
 
   constructor(private readonly deps: SupervisorDeps) {}
 
@@ -61,7 +62,7 @@ export class Supervisor {
   }
 
   async reconcile(): Promise<void> {
-    if (this.stopped) return;
+    if (this.stopped) return this.stopping;
     if (this.reconciling) {
       this.again = true;
       return this.reconciling;
@@ -129,13 +130,15 @@ export class Supervisor {
   }
 
   /** Stops every loop and closes every relay socket at once (SIGTERM). */
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    if (this.stopping) return this.stopping;
     this.stopped = true;
     clearInterval(this.reconcileTimer);
-    await Promise.allSettled([...this.running.values()].map(async running => {
+    // A disconnect arriving during shutdown must await this same cleanup before revoking credentials.
+    this.stopping = Promise.allSettled([...this.running.values()].map(async running => {
       await Promise.allSettled([running.loop?.stop(), running.holder?.stop()]);
-    }));
-    this.running.clear();
+    })).then(() => { this.running.clear(); });
+    return this.stopping;
   }
 
   /** Counts for the operator route. */

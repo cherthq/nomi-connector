@@ -13,8 +13,8 @@ function deferred<T>() {
 
 afterEach(() => vi.useRealTimers());
 
-describe('disconnect during a running reconciliation', () => {
-  it('stops the actual loop before revoking credentials and stops its holder without waiting for typing', async () => {
+describe('disconnect during supervisor cleanup', () => {
+  it.each(['reconciliation', 'shutdown'] as const)('awaits typing before revocation during %s without delaying holder shutdown', async mode => {
     vi.useFakeTimers();
     let supervisor: Supervisor | undefined;
     const h = harness({ voice: true, hooks: { bindingChanged: id => supervisor?.bindingChanged(id) } });
@@ -56,7 +56,7 @@ describe('disconnect during a running reconciliation', () => {
       if (holdNextRead) { holdNextRead = false; await oldRead.promise; }
       return rows;
     };
-    const reconciling = supervisor.reconcile();
+    const reconciling = mode === 'reconciliation' ? supervisor.reconcile() : supervisor.stop();
     await vi.advanceTimersByTimeAsync(0);
     const disconnecting = h.setup.disconnect(binding.id);
     await vi.advanceTimersByTimeAsync(0);
